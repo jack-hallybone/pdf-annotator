@@ -18,6 +18,8 @@ import {
   rotationFromAppearanceMatrix,
 } from "./annotationGeometry";
 import { ANNOTATION_BOOKMARK_KEY } from "./annotationBookmarkKey";
+import { IMAGE_CROP_KEY, isValidCrop } from "./imageCrop";
+import { jpegForPdf } from "./jpegPassthrough";
 import { normalizeAnnotationComment } from "./annotationComments";
 import { strippedDocumentText } from "./untrustedText";
 import {
@@ -28,7 +30,13 @@ import {
   unresolvedSourceId,
 } from "./annotationSourceKey";
 import { loadEditablePdf } from "./pdfPageOperations";
-import type { PdfAnnotation, PdfPoint, PdfRect } from "./types";
+import type {
+  ImageCrop,
+  ImageStampMimeType,
+  PdfAnnotation,
+  PdfPoint,
+  PdfRect,
+} from "./types";
 
 // Each annotation subtype has a different runtime shape; every field is validated below.
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -100,11 +108,16 @@ export async function annotationTextCharacters(
 }
 
 // Imported stamps are retained as PNG/base64 in annotation state, so these stay well below the general file-image preflight ceiling.
-const MAX_EDITABLE_STAMP_PIXELS = 4_000_000;
-const MAX_EDITABLE_STAMP_PIXELS_PER_DOCUMENT = 12_000_000;
-const MAX_ENCODED_STAMP_STREAM_BYTES = 16 * 1024 * 1024;
+// The same ceiling a photo added here meets (imageImport.ts), so one saved from this app reopens editable.
+const MAX_EDITABLE_STAMP_PIXELS = 16_000_000;
+const MAX_EDITABLE_STAMP_PIXELS_PER_DOCUMENT = 64_000_000;
+const MAX_ENCODED_STAMP_STREAM_BYTES = 32 * 1024 * 1024;
+// What the editable stamps of one document may hold in memory, as the base64 each keeps: pixels alone do not bound it, as a JPEG stream can carry far more bytes than its pixels need.
+const MAX_EDITABLE_STAMP_BYTES_PER_DOCUMENT = 128 * 1024 * 1024;
 type ImportedStampBudget = {
+  bytesByKey: Map<string, number>;
   pixelsByKey: Map<string, number>;
+  totalBytes: number;
   totalPixels: number;
 };
 const importedStampBudgets = new WeakMap<Uint8Array, ImportedStampBudget>();
@@ -310,10 +323,11 @@ async function mapExistingAnnotation(
         rect: image.rect,
         comment: extractAnnotationComment(annotation),
         imageData: image.imageData,
-        mimeType: "image/png",
+        mimeType: image.mimeType,
         widthPx: image.widthPx,
         heightPx: image.heightPx,
         rotation: image.rotation,
+        ...(image.crop ? { crop: image.crop } : {}),
       };
     }
 
@@ -1027,7 +1041,9 @@ function getEditablePdf(pdfBytes: Uint8Array) {
 }
 
 type ExtractedStampImage = {
+  crop?: ImageCrop;
   imageData: string;
+  mimeType: ImageStampMimeType;
   widthPx: number;
   heightPx: number;
   rotation: number;
@@ -1403,6 +1419,10 @@ async function extractStampImageNow(
     const bitsPerComponent = imageStream.dict
       .lookupMaybe(PDFName.of("BitsPerComponent"), PDFNumber)
       ?.asNumber();
+    const filter = imageStream.dict
+      .lookupMaybe(PDFName.of("Filter"), PDFName)
+      ?.decodeText();
+    const jpeg = filter === "DCTDecode";
     if (
       !width ||
       !height ||
@@ -1411,25 +1431,85 @@ async function extractStampImageNow(
       width <= 0 ||
       height <= 0 ||
       width * height > MAX_EDITABLE_STAMP_PIXELS ||
-      colorSpace !== "DeviceRGB" ||
       bitsPerComponent !== 8 ||
-      !isIdentityOrAbsentDecodeArray(imageStream.dict, 3) ||
-      !isSimpleFlateStream(imageStream) ||
-      imageStream.getContentsSize() > MAX_ENCODED_STAMP_STREAM_BYTES
+      imageStream.getContentsSize() > MAX_ENCODED_STAMP_STREAM_BYTES ||
+      (jpeg
+        ? (colorSpace !== "DeviceRGB" && colorSpace !== "DeviceGray") ||
+          !isIdentityOrAbsentDecodeArray(
+            imageStream.dict,
+            colorSpace === "DeviceGray" ? 1 : 3,
+          ) ||
+          imageStream.dict.get(PDFName.of("DecodeParms")) !== undefined ||
+          imageStream.dict.get(PDFName.of("SMask")) !== undefined
+        : colorSpace !== "DeviceRGB" ||
+          !isIdentityOrAbsentDecodeArray(imageStream.dict, 3) ||
+          !isSimpleFlateStream(imageStream))
     ) {
+      return null;
+    }
+
+    const crop = await storedImageCrop(
+      pdfBytes,
+      pageIndex,
+      annotation,
+      annotationIndex,
+    );
+    if (crop === null) {
       return null;
     }
 
     const pixelCount = width * height;
     const stampBudget = importedStampBudgets.get(pdfBytes) ?? {
+      bytesByKey: new Map<string, number>(),
       pixelsByKey: new Map<string, number>(),
+      totalBytes: 0,
       totalPixels: 0,
+    };
+    // Charged only once the stamp is kept, and as the base64 it is kept as.
+    const chargeBytes = (heldBytes: number) => {
+      const nextTotalBytes =
+        stampBudget.totalBytes -
+        (stampBudget.bytesByKey.get(budgetKey) ?? 0) +
+        heldBytes;
+      if (nextTotalBytes > MAX_EDITABLE_STAMP_BYTES_PER_DOCUMENT) {
+        return false;
+      }
+      stampBudget.bytesByKey.set(budgetKey, heldBytes);
+      stampBudget.totalBytes = nextTotalBytes;
+      stampBudget.pixelsByKey.set(budgetKey, pixelCount);
+      stampBudget.totalPixels = nextTotalPixels;
+      importedStampBudgets.set(pdfBytes, stampBudget);
+      return true;
     };
     const previouslyCountedPixels = stampBudget.pixelsByKey.get(budgetKey) ?? 0;
     const nextTotalPixels =
       stampBudget.totalPixels - previouslyCountedPixels + pixelCount;
     if (nextTotalPixels > MAX_EDITABLE_STAMP_PIXELS_PER_DOCUMENT) {
       return null;
+    }
+
+    if (jpeg) {
+      // The stream is a whole JPEG file: kept as it is, only checked to be one the browser decodes to the size the dictionary claims.
+      const passthrough = jpegForPdf(imageStream.getContents());
+      if (
+        !passthrough ||
+        passthrough.width !== width ||
+        passthrough.height !== height
+      ) {
+        return null;
+      }
+      if (!chargeBytes(Math.ceil(passthrough.bytes.length / 3) * 4)) {
+        return null;
+      }
+      return {
+        ...(crop === NO_STORED_CROP ? {} : { crop }),
+        imageData: bytesToBase64(passthrough.bytes),
+        mimeType: "image/jpeg",
+        widthPx: width,
+        heightPx: height,
+        rotation,
+        rect: stampRect,
+      };
     }
 
     const rgbBytes = await decodeBoundedFlateStream(
@@ -1461,11 +1541,13 @@ async function extractStampImageNow(
       return null;
     }
 
-    stampBudget.pixelsByKey.set(budgetKey, pixelCount);
-    stampBudget.totalPixels = nextTotalPixels;
-    importedStampBudgets.set(pdfBytes, stampBudget);
+    if (!chargeBytes(imageData.length)) {
+      return null;
+    }
     return {
+      ...(crop === NO_STORED_CROP ? {} : { crop }),
       imageData,
+      mimeType: "image/png",
       widthPx: width,
       heightPx: height,
       rotation,
@@ -1474,6 +1556,53 @@ async function extractStampImageNow(
   } catch {
     return null;
   }
+}
+
+const NO_STORED_CROP = Symbol("no stored crop");
+
+// The crop this app wrote beside the image (imageCrop.ts); NO_STORED_CROP when there is none, and null when one is there but is not a crop this app could have written, so the stamp stays read-only rather than showing the wrong part.
+async function storedImageCrop(
+  pdfBytes: Uint8Array,
+  pageIndex: number,
+  annotation: ExistingPdfAnnotation,
+  annotationIndex?: number,
+): Promise<ImageCrop | typeof NO_STORED_CROP | null> {
+  const resolved = await existingAnnotationDict(
+    pdfBytes,
+    pageIndex,
+    annotation,
+    annotationIndex,
+  );
+  const value = resolved
+    ? resolve(
+        resolved.pdfDoc,
+        resolved.annotDict.get(PDFName.of(IMAGE_CROP_KEY)),
+      )
+    : undefined;
+  if (value === undefined) {
+    return NO_STORED_CROP;
+  }
+  if (!(value instanceof PDFArray) || value.size() !== 4) {
+    return null;
+  }
+  const sides = [0, 1, 2, 3].map(
+    (index) => value.lookupMaybe(index, PDFNumber)?.asNumber() ?? Number.NaN,
+  );
+  const crop: ImageCrop = {
+    left: sides[0],
+    top: sides[1],
+    right: sides[2],
+    bottom: sides[3],
+  };
+  return isValidCrop(crop) ? crop : null;
+}
+
+function bytesToBase64(bytes: Uint8Array) {
+  let binary = "";
+  for (let index = 0; index < bytes.length; index += 8192) {
+    binary += String.fromCharCode(...bytes.subarray(index, index + 8192));
+  }
+  return btoa(binary);
 }
 
 function enqueueStampDecode<T>(task: () => Promise<T>) {

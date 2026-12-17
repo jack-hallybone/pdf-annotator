@@ -1,5 +1,15 @@
 // PdfPageView owns the page-level pointer state; these overlays reach it only through props.
-import { AlignLeft, Copy, RotateCw, Trash2 } from "lucide-react";
+import {
+  AlignLeft,
+  Check,
+  Copy,
+  Crop,
+  MessageSquare,
+  RotateCw,
+  Trash2,
+} from "lucide-react";
+import { annotationSupportsComment } from "../annotationComments";
+import { toolTakesHoldOf } from "../toolHold";
 import { memo, useLayoutEffect, useRef, useState } from "react";
 import type { RefObject } from "react";
 import {
@@ -13,8 +23,20 @@ import {
   boundsForRects,
   resizeImageStampToHeight,
   resizeImageStampToWidth,
+  rotatedAnnotationRect,
 } from "../annotationGeometry";
 import { FREE_TEXT_LINE_HEIGHT } from "../freeTextLayout";
+import {
+  CROP_HANDLES,
+  cropHandlePosition,
+  fullImageFrame,
+  imageCrop,
+  imageStampDataUrl,
+  trimOnScreenSide,
+  visibleFraction,
+  withTrimOnScreenSide,
+  type CropHandle,
+} from "../imageCrop";
 import { isPenEraser, useVisiblePageBounds } from "../pagePointerGeometry";
 import {
   annotationContentTransform,
@@ -26,7 +48,7 @@ import {
   NumberSetting,
   SettingsPanelShell,
 } from "../SettingsPanel";
-import type { PageViewport, PdfAnnotation, Tool } from "../types";
+import type { PageViewport, PdfAnnotation, PdfRect, Tool } from "../types";
 import { strippedLiveText } from "../untrustedText";
 import { clamp } from "../viewerConfig";
 import {
@@ -112,7 +134,8 @@ export const AnnotationShape = memo(function AnnotationShape({
         return;
       }
 
-      if (tool === "draw") {
+      // A drawing tool goes on drawing over a mark of any other kind: the press is left to the page, which starts the new mark, and the one underneath is neither selected nor moved. Only the select tool, and a tool over a mark of its own kind, take hold of it.
+      if (!toolTakesHoldOf(tool, annotation)) {
         return;
       }
 
@@ -121,8 +144,7 @@ export const AnnotationShape = memo(function AnnotationShape({
       if (tool === "highlight") {
         if (
           annotation.kind === "textHighlight" ||
-          annotation.kind === "freehandHighlight" ||
-          annotation.kind === "draw"
+          annotation.kind === "freehandHighlight"
         ) {
           event.preventDefault();
           if (!selected) {
@@ -148,7 +170,10 @@ export const AnnotationShape = memo(function AnnotationShape({
         return;
       }
 
-      if (tool === "freeText" || tool === "stickyNote") {
+      if (
+        (tool === "freeText" || tool === "stickyNote") &&
+        toolTakesHoldOf(tool, annotation)
+      ) {
         event.stopPropagation();
       }
     },
@@ -327,13 +352,13 @@ export const AnnotationShape = memo(function AnnotationShape({
       );
       return (
         <g {...commonProps}>
-          <image
-            height={localHeight}
-            href={`data:${annotation.mimeType};base64,${annotation.imageData}`}
-            preserveAspectRatio="xMidYMid meet"
-            transform={transform}
-            width={localWidth}
-          />
+          <g transform={transform}>
+            <CroppedImage
+              annotation={annotation}
+              height={localHeight}
+              width={localWidth}
+            />
+          </g>
         </g>
       );
     }
@@ -399,6 +424,38 @@ export const AnnotationShape = memo(function AnnotationShape({
     }
   }
 });
+
+// The part of the image `crop` leaves showing, stretched to `width` by `height`: the nested <svg> clips to its own box, and its viewBox picks the part, in units of the whole image.
+export function CroppedImage({
+  annotation,
+  height,
+  opacity,
+  width,
+}: {
+  annotation: Extract<PdfAnnotation, { kind: "imageStamp" }>;
+  height: number;
+  opacity?: number;
+  width: number;
+}) {
+  const crop = imageCrop(annotation);
+  const visible = visibleFraction(crop);
+  return (
+    <svg
+      height={height}
+      opacity={opacity}
+      preserveAspectRatio="none"
+      viewBox={`${crop.left} ${crop.top} ${visible.width} ${visible.height}`}
+      width={width}
+    >
+      <image
+        height={1}
+        href={imageStampDataUrl(annotation)}
+        preserveAspectRatio="none"
+        width={1}
+      />
+    </svg>
+  );
+}
 
 function TextHighlightHandles({
   annotation,
@@ -555,35 +612,185 @@ export function ImageStampSelectionOverlay({
   );
 }
 
+export type ImageCropDrag = {
+  annotationId: string;
+  // The whole image's frame when the drag began: it stays put while the crop changes.
+  full: PdfRect;
+  handle: CropHandle;
+  pointerId: number;
+};
+
+// While an image is being cropped: the whole image, dimmed, with what the crop leaves showing over it at full strength, and a handle on each corner and side of the crop.
+export function ImageCropOverlay({
+  annotation,
+  onBeginDrag,
+  viewport,
+}: {
+  annotation: Extract<PdfAnnotation, { kind: "imageStamp" }>;
+  onBeginDrag: (
+    event: React.PointerEvent<SVGElement>,
+    handle: CropHandle,
+    full: PdfRect,
+  ) => void;
+  viewport: PageViewport;
+}) {
+  const rotation = annotation.rotation ?? 0;
+  const crop = imageCrop(annotation);
+  const full = fullImageFrame(annotation.rect, crop, rotation);
+  const frame = annotationContentTransform(
+    pdfRectToViewportRect(full, viewport),
+    viewport,
+    rotation,
+  );
+  const width = frame.localWidth;
+  const height = frame.localHeight;
+  const visible = visibleFraction(crop);
+  const box = {
+    height: visible.height * height,
+    width: visible.width * width,
+    x: crop.left * width,
+    y: crop.top * height,
+  };
+
+  return (
+    <g className="image-crop-overlay" style={{ pointerEvents: "auto" }}>
+      <g transform={frame.transform}>
+        <image
+          height={height}
+          href={imageStampDataUrl(annotation)}
+          opacity={0.35}
+          pointerEvents="none"
+          preserveAspectRatio="none"
+          width={width}
+        />
+        <rect
+          fill="none"
+          height={height}
+          pointerEvents="none"
+          stroke={SELECTION_ACCENT}
+          strokeDasharray="2 3"
+          strokeOpacity={0.6}
+          strokeWidth="1"
+          width={width}
+        />
+        <g pointerEvents="none" transform={`translate(${box.x} ${box.y})`}>
+          <CroppedImage
+            annotation={annotation}
+            height={box.height}
+            width={box.width}
+          />
+        </g>
+        <rect
+          fill="none"
+          height={box.height}
+          pointerEvents="none"
+          stroke={SELECTION_ACCENT}
+          strokeWidth="1.5"
+          width={box.width}
+          x={box.x}
+          y={box.y}
+        />
+        {CROP_HANDLES.map((handle) => {
+          const position = cropHandlePosition(handle, crop);
+          const corner = handle.includes("-");
+          const size = corner ? 10 : 8;
+          return (
+            <rect
+              aria-label={`Crop ${handle.replace("-", " ")}`}
+              className="image-crop-handle"
+              data-crop-handle={handle}
+              fill="white"
+              height={size}
+              key={handle}
+              onPointerDown={(event) => onBeginDrag(event, handle, full)}
+              stroke={SELECTION_ACCENT}
+              strokeWidth="2"
+              style={{
+                cursor: cropHandleCursor(handle, rotation + viewport.rotation),
+              }}
+              width={size}
+              x={position.x * width - size / 2}
+              y={position.y * height - size / 2}
+            />
+          );
+        })}
+      </g>
+    </g>
+  );
+}
+
+// The resize cursor that points along the handle's direction as it shows on screen.
+function cropHandleCursor(handle: CropHandle, turn: number) {
+  const order: CropHandle[] = [
+    "top",
+    "top-right",
+    "right",
+    "bottom-right",
+    "bottom",
+    "bottom-left",
+    "left",
+    "top-left",
+  ];
+  const cursors = ["ns", "nesw", "ew", "nwse", "ns", "nesw", "ew", "nwse"];
+  const quarters = ((Math.round(turn / 90) % 4) + 4) % 4;
+  return `${cursors[(order.indexOf(handle) + quarters * 2) % 8]}-resize`;
+}
+
 export function SelectionToolbar({
   annotations,
+  cropping = false,
   onClose,
   onBeginEdit,
   onCopyText,
   onDelete,
+  onRequestComment,
+  onToggleCrop,
   onUpdate,
   pageRef,
   viewport,
 }: {
   annotations: PdfAnnotation[];
+  // The one image selected is being cropped: the trims replace its size rows.
+  cropping?: boolean;
+  onToggleCrop?: () => void;
   onClose: () => void;
   onBeginEdit: () => void;
   onCopyText?: () => void;
   onDelete: () => void;
+  onRequestComment?: (annotationId: string) => void;
   onUpdate: (updater: (annotation: PdfAnnotation) => PdfAnnotation) => void;
   pageRef: RefObject<HTMLDivElement | null>;
   viewport: PageViewport;
 }) {
+  const first = annotations[0];
+  // While cropping, clear of the whole image, so it never covers the part being cropped away.
   const bounds = pdfRectToViewportRect(
-    boundsForRects(annotations.map(annotationBounds)),
+    cropping && first?.kind === "imageStamp"
+      ? rotatedAnnotationRect(
+          fullImageFrame(first.rect, imageCrop(first), first.rotation ?? 0),
+          first.rotation ?? 0,
+        )
+      : boundsForRects(annotations.map(annotationBounds)),
     viewport,
   );
-  const first = annotations[0];
   const showsFontSize = annotations.length === 1 && first?.kind === "freeText";
   const showsImageSize =
-    annotations.length === 1 && first?.kind === "imageStamp";
+    annotations.length === 1 && first?.kind === "imageStamp" && !cropping;
+  const showsImageTrims =
+    annotations.length === 1 && first?.kind === "imageStamp" && cropping;
+  const showsCrop =
+    Boolean(onToggleCrop) &&
+    annotations.length === 1 &&
+    first?.kind === "imageStamp";
   const showsStroke = annotations.some(hasStroke);
   const showsOpacity = annotations.some(hasOpacity);
+  const commentTarget =
+    onRequestComment &&
+    annotations.length === 1 &&
+    first &&
+    annotationSupportsComment(first)
+      ? first
+      : null;
   const showsCopyText = annotations.some(
     (annotation) => annotation.kind === "textHighlight",
   );
@@ -600,7 +807,8 @@ export function SelectionToolbar({
         (showsStroke && hasStroke(first))),
     ) ||
     showsFontSize ||
-    showsImageSize;
+    showsImageSize ||
+    showsImageTrims;
   const toolbarRef = useRef<HTMLDivElement | null>(null);
   const visibleBounds = useVisiblePageBounds(pageRef, viewport);
   const rowHeights = [
@@ -610,6 +818,7 @@ export function SelectionToolbar({
     showsFontSize ? 30 : 0,
     showsImageSize ? 30 : 0,
     showsImageSize ? 30 : 0,
+    ...(showsImageTrims ? [30, 30, 30, 30] : []),
     30,
   ].filter((height) => height > 0);
   const toolbarHeight =
@@ -799,6 +1008,42 @@ export function SelectionToolbar({
               </div>
             </>
           ) : null}
+          {showsImageTrims && first?.kind === "imageStamp"
+            ? (["top", "right", "bottom", "left"] as const).map((side) => (
+                <div key={side} onPointerDownCapture={onBeginEdit}>
+                  <NumberSetting
+                    label={`Trim ${side} mm`}
+                    max={2000}
+                    min={0}
+                    onChange={(value) =>
+                      onUpdate((current) =>
+                        current.kind === "imageStamp"
+                          ? withTrimOnScreenSide(
+                              current,
+                              side,
+                              (current.rotation ?? 0) + viewport.rotation,
+                              millimetresToPdfUnits(value, viewport),
+                            )
+                          : current,
+                      )
+                    }
+                    step={1}
+                    value={
+                      Math.round(
+                        pdfUnitsToMillimetres(
+                          trimOnScreenSide(
+                            first,
+                            side,
+                            (first.rotation ?? 0) + viewport.rotation,
+                          ),
+                          viewport,
+                        ) * 10,
+                      ) / 10
+                    }
+                  />
+                </div>
+              ))
+            : null}
           {showsNumberRows ? (
             <span className="menu-separator" role="separator" />
           ) : null}
@@ -811,6 +1056,39 @@ export function SelectionToolbar({
               >
                 <Copy size={14} />
                 Copy text
+              </button>
+            ) : null}
+            {commentTarget && onRequestComment ? (
+              <button
+                aria-label={
+                  "comment" in commentTarget && commentTarget.comment
+                    ? "Edit comment"
+                    : "Add comment"
+                }
+                className="ghost selection-comment-button row nowrap"
+                onClick={() => onRequestComment(commentTarget.id)}
+                title="Comment"
+                type="button"
+              >
+                <MessageSquare size={14} />
+                Comment
+              </button>
+            ) : null}
+            {showsCrop && onToggleCrop ? (
+              <button
+                aria-label={cropping ? "Finish cropping" : "Crop image"}
+                aria-pressed={cropping}
+                className={
+                  cropping
+                    ? "primary selection-crop-button row nowrap"
+                    : "ghost selection-crop-button row nowrap"
+                }
+                onClick={onToggleCrop}
+                title={cropping ? "Done cropping" : "Crop"}
+                type="button"
+              >
+                {cropping ? <Check size={14} /> : <Crop size={14} />}
+                {cropping ? "Done" : "Crop"}
               </button>
             ) : null}
             {showsRotate ? (
@@ -830,7 +1108,7 @@ export function SelectionToolbar({
                 title="Rotate 90°"
                 type="button"
               >
-                <RotateCw size={15} />
+                <RotateCw size={16} />
               </button>
             ) : null}
             <button
@@ -840,7 +1118,7 @@ export function SelectionToolbar({
               title="Delete"
               type="button"
             >
-              <Trash2 size={15} />
+              <Trash2 size={16} />
             </button>
           </div>
         </SettingsPanelShell>

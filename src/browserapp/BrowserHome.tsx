@@ -45,7 +45,7 @@ export function BrowserHome({
               onClick={() => void openPdfDocuments()}
               type="button"
             >
-              <FolderOpen size={22} />
+              <FolderOpen size={20} />
               Open PDFs
             </button>
             <div className="browserapp-home-template-grid">
@@ -69,7 +69,7 @@ export function BrowserHome({
             className="browserapp-home-drop-message"
             hidden={!dragActive}
           >
-            <FolderOpen size={22} />
+            <FolderOpen size={20} />
             <span>Drop PDFs to open</span>
           </div>
         </div>
@@ -107,7 +107,7 @@ export function BrowserHome({
                 onClick={() => void onInstall()}
                 type="button"
               >
-                <Download size={18} />
+                <Download size={20} />
                 Install
               </button>
             ) : null}

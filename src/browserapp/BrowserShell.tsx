@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { AppWindow } from "lucide-react";
 // From its own module, not the tabbedapp barrel: the barrel also exports TabbedAppDocument, and a static path to it here would defeat the shell's own lazy import.
 import { TabbedAppShell } from "../tabbedapp/TabbedAppShell";
 import type {
@@ -92,6 +93,16 @@ function BrowserShellInner() {
           const launchedDocuments =
             await browserFileHandlesToHostDocuments(handles);
           shellRef.current?.openDocuments(launchedDocuments);
+          // A file the launch carried but that could not be read used to be dropped without a word.
+          const missed = handles.length - launchedDocuments.length;
+          if (missed > 0) {
+            shellRef.current?.showNotice(
+              missed === 1
+                ? "1 of the files you opened could not be read."
+                : `${missed} of the ${handles.length} files you opened could not be read.`,
+              { tone: "warning" },
+            );
+          }
         } catch {
           shellRef.current?.showNotice("Could not open this file.", {
             tone: "danger",
@@ -129,6 +140,7 @@ function BrowserShellInner() {
   return (
     <TabbedAppShell
       fileAdapter={browserFileAdapter}
+      newTabMenuActions={installedAsApp ? NEW_WINDOW_ACTIONS : undefined}
       onDocumentsChange={setDocuments}
       ref={shellRef}
       renderHome={(props) => (
@@ -142,6 +154,18 @@ function BrowserShellInner() {
     />
   );
 }
+
+// Only in the installed app: a browser tab already has the browser's own New window. Files opened from File Explorer still go to the window already open (launch_handler focus-existing), so a second window is something the reader asks for, here.
+const NEW_WINDOW_ACTIONS = [
+  {
+    label: "New window",
+    // An in-scope window.open from an app window opens another window of the app, not a browser tab.
+    onSelect: () => {
+      window.open(import.meta.env.BASE_URL, "_blank", "noopener");
+    },
+    renderIcon: (size: number) => <AppWindow size={size} />,
+  },
+];
 
 function isPwaDisplayMode() {
   return (

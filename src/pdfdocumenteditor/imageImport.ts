@@ -1,7 +1,13 @@
+import { uint8ArrayToArrayBuffer } from "../bytes";
+import { jpegForPdf } from "./jpegPassthrough";
+import type { ImageStampMimeType } from "./types";
+
 export type PreparedImageStamp = {
   data: string;
   heightPx: number;
-  mimeType: "image/png";
+  mimeType: ImageStampMimeType;
+  // Clockwise degrees the camera asked for, when the image is kept as it was taken.
+  rotation: number;
   widthPx: number;
 };
 
@@ -10,10 +16,10 @@ const SUPPORTED_IMAGE_TYPES = new Set([
   "image/png",
   "image/webp",
 ]);
-const MAX_IMAGE_DIMENSION = 1800;
-const MAX_IMAGE_PIXELS = 2_400_000;
-/* What one stamp may weigh, which the pixel caps above do not bound: `imageData` is base64 held for as long as the tab lives, and every undo entry naming the stamp names that string. */
-export const MAX_IMAGE_STAMP_BYTES = 2 * 1024 * 1024;
+/* What one stamp may weigh, which the source pixel caps below do not bound: `imageData` is base64 held for as long as the tab lives, and every undo entry naming the stamp names that string. Room for the largest source file this accepts, base64 and all, so a photo is kept at full resolution. */
+export const MAX_IMAGE_STAMP_BYTES = 48 * 1024 * 1024;
+// A re-encoded photo, which has no transparency to keep: close enough to the original that a print cannot tell, and a fraction of PNG's size.
+const REENCODED_JPEG_QUALITY = 0.95;
 const MAX_IMAGE_ENCODE_ATTEMPTS = 6;
 const MAX_SOURCE_IMAGE_BYTES = 32 * 1024 * 1024;
 const MAX_SOURCE_IMAGE_DIMENSION = 12_000;
@@ -88,26 +94,78 @@ async function prepareImageStampBlob(blob: Blob): Promise<PreparedImageStamp> {
   }
   assertSafeSourceImageDimensions(headerDimensions);
 
-  const bitmap = await createImageBitmap(blob);
+  if (blob.type === "image/jpeg") {
+    const passthrough = await passthroughJpeg(blob);
+    if (passthrough) {
+      return passthrough;
+    }
+  }
+
+  // Turned upright as the camera asked: the re-encoded pixels carry no orientation of their own.
+  const bitmap = await createImageBitmap(blob, {
+    imageOrientation: "from-image",
+  });
   try {
     assertSafeSourceImageDimensions({
       height: bitmap.height,
       width: bitmap.width,
     });
 
+    // PNG and WebP can be transparent, so stay PNG; a JPEG that cannot go in as it is has nothing transparent to lose.
+    const mimeType: ImageStampMimeType =
+      blob.type === "image/jpeg" ? "image/jpeg" : "image/png";
     const encoded = await encodedWithinByteBudget(
-      boundedImageDimensions(bitmap.width, bitmap.height),
-      (dimensions) => encodeBitmapAsPngBase64(bitmap, dimensions),
+      { height: bitmap.height, width: bitmap.width },
+      (dimensions) => encodeBitmapAsBase64(bitmap, dimensions, mimeType),
     );
     return {
       data: encoded.data,
       heightPx: encoded.height,
-      mimeType: "image/png",
+      mimeType,
+      rotation: 0,
       widthPx: encoded.width,
     };
   } finally {
     bitmap.close();
   }
+}
+
+// The photo's own bytes, less its metadata (see jpegForPdf), once the browser has shown it decodes to the size its header claims.
+async function passthroughJpeg(blob: Blob): Promise<PreparedImageStamp | null> {
+  const jpeg = jpegForPdf(new Uint8Array(await blob.arrayBuffer()));
+  if (!jpeg) {
+    return null;
+  }
+  assertSafeSourceImageDimensions(jpeg);
+
+  let bitmap: ImageBitmap;
+  try {
+    bitmap = await createImageBitmap(
+      new Blob([uint8ArrayToArrayBuffer(jpeg.bytes)], { type: "image/jpeg" }),
+      { imageOrientation: "none" },
+    );
+  } catch {
+    return null;
+  }
+  const decodes = bitmap.width === jpeg.width && bitmap.height === jpeg.height;
+  bitmap.close();
+  if (!decodes) {
+    return null;
+  }
+
+  const data = await blobToBase64(
+    new Blob([uint8ArrayToArrayBuffer(jpeg.bytes)]),
+  );
+  if (data.length > MAX_IMAGE_STAMP_BYTES) {
+    return null;
+  }
+  return {
+    data,
+    heightPx: jpeg.height,
+    mimeType: "image/jpeg",
+    rotation: jpeg.rotation,
+    widthPx: jpeg.width,
+  };
 }
 
 /** The bound is the measurement, never the estimate: only an encoding already weighed against `MAX_IMAGE_STAMP_BYTES` is returned. */
@@ -131,25 +189,6 @@ export async function encodedWithinByteBudget(
   throw new Error("The image could not be reduced to a size this app can add.");
 }
 
-function boundedImageDimensions(
-  width: number,
-  height: number,
-): ImageHeaderDimensions {
-  const dimensionScale = Math.min(
-    1,
-    MAX_IMAGE_DIMENSION / Math.max(width, height),
-  );
-  const pixelScale = Math.min(
-    1,
-    Math.sqrt(MAX_IMAGE_PIXELS / Math.max(1, width * height)),
-  );
-
-  return scaledDimensions(
-    { height, width },
-    Math.min(dimensionScale, pixelScale),
-  );
-}
-
 function scaledDimensions(
   { height, width }: ImageHeaderDimensions,
   scale: number,
@@ -160,9 +199,11 @@ function scaledDimensions(
   };
 }
 
-async function encodeBitmapAsPngBase64(
-  bitmap: ImageBitmap,
+export async function encodeBitmapAsBase64(
+  bitmap: ImageBitmap | HTMLCanvasElement,
   { height, width }: ImageHeaderDimensions,
+  mimeType: ImageStampMimeType,
+  quality = REENCODED_JPEG_QUALITY,
 ) {
   const canvas = document.createElement("canvas");
   canvas.width = width;
@@ -177,7 +218,7 @@ async function encodeBitmapAsPngBase64(
   context.clearRect(0, 0, canvas.width, canvas.height);
   context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
 
-  return blobToBase64(await canvasToPngBlob(canvas));
+  return blobToBase64(await canvasToBlob(canvas, mimeType, quality));
 }
 
 export function readImageHeaderDimensions(
@@ -347,19 +388,27 @@ function uint32be(bytes: Uint8Array, offset: number) {
   );
 }
 
-function canvasToPngBlob(canvas: HTMLCanvasElement) {
+function canvasToBlob(
+  canvas: HTMLCanvasElement,
+  mimeType: ImageStampMimeType,
+  quality: number,
+) {
   return new Promise<Blob>((resolve, reject) => {
-    canvas.toBlob((blob) => {
-      if (blob) {
-        resolve(blob);
-      } else {
-        reject(new Error("Could not encode the image."));
-      }
-    }, "image/png");
+    canvas.toBlob(
+      (blob) => {
+        if (blob) {
+          resolve(blob);
+        } else {
+          reject(new Error("Could not encode the image."));
+        }
+      },
+      mimeType,
+      quality,
+    );
   });
 }
 
-async function blobToBase64(blob: Blob) {
+export async function blobToBase64(blob: Blob) {
   const bytes = new Uint8Array(await blob.arrayBuffer());
   let binary = "";
   const chunkSize = 8192;

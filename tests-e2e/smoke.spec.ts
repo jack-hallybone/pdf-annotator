@@ -164,8 +164,8 @@ test("a downloaded copy can be reopened in the app", async ({ page }) => {
   await expectFirstPagePainted(page);
 });
 
-// Nothing on the page changes between these clicks, so its view never re-renders: the trust "Always allow" adds has to reach the links it drew beforehand.
-test('"Always allow" reaches the next link on the same page, and still asks before one that adds a recipient', async ({
+// There is no "always allow": a link opened once still asks the next time, as do the other links to the same address.
+test("every link asks before it opens, even one opened before", async ({
   page,
 }) => {
   await page.addInitScript(() => {
@@ -190,22 +190,21 @@ test('"Always allow" reaches the next link on the same page, and still asks befo
     page.evaluate(() => (window as unknown as { __opened: string[] }).__opened);
 
   await link("mailto:support@vendor.example").click();
-  await dialog.getByRole("checkbox", { name: /^Always allow/ }).check();
+  await expect(dialog.getByRole("checkbox")).toHaveCount(0);
   await dialog.getByRole("button", { name: "Open" }).click();
   await expect(dialog).toBeHidden();
-  await expect.poll(opened).toContain("mailto:support@vendor.example");
+  await expect.poll(opened).toEqual(["mailto:support@vendor.example"]);
 
-  await link("mailto:support@vendor.example?subject=Later").click();
-  await expect
-    .poll(opened)
-    .toContain("mailto:support@vendor.example?subject=Later");
-  await expect(dialog).toBeHidden();
-
-  await link("mailto:support@vendor.example?bcc=attacker@evil.example").click();
-  await expect(dialog).toBeVisible();
-  expect(await opened()).not.toContain(
-    "mailto:support@vendor.example?bcc=attacker@evil.example",
-  );
+  for (const url of [
+    "mailto:support@vendor.example",
+    "mailto:support@vendor.example?subject=Later",
+  ]) {
+    await link(url).click();
+    await expect(dialog).toBeVisible();
+    await dialog.getByRole("button", { name: "Cancel" }).click();
+    await expect(dialog).toBeHidden();
+  }
+  expect(await opened()).toEqual(["mailto:support@vendor.example"]);
 });
 
 // Three links on one page: a plain address, the same address with a subject, and the same address adding a Bcc.

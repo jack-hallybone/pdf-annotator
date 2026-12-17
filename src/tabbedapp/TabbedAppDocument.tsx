@@ -30,6 +30,7 @@ import { canEditReadOnlyCopy } from "../pdfdocumenteditor";
 import { usesAnnotationLayer } from "../pdfdocumenteditor";
 import { ZOOM_STEP } from "../pdfdocumenteditor";
 import type { Tool, ToolPresetMap, ToolSettings } from "../pdfdocumenteditor";
+import type { DocumentBusyOperation } from "../pdfdocumenteditor";
 import { SIDEBAR_DEFAULT_WIDTH } from "./sidebarConfig";
 import { composeTabbedAppSession } from "./tabbedAppSession";
 import type { SensitiveTabbedAppDocumentSession } from "./tabbedAppSession";
@@ -39,6 +40,8 @@ export type {
 } from "./tabbedAppSession";
 import { DocumentSidebar } from "./components/DocumentSidebar";
 import { FindBar } from "./components/FindBar";
+import { PageSizeDialog } from "./components/PageSizeDialog";
+import { pageSizeToPoints, pointsToPageSizeMm } from "../pageSizes";
 import type { DocumentSidebarTab } from "./components/DocumentSidebar";
 import {
   EMPTY_ANNOTATION_FILTER,
@@ -106,10 +109,12 @@ export type TabbedAppDocumentProps = PdfDocumentEditorHostCapabilities & {
   initialSession?: SensitiveTabbedAppDocumentSession | null;
   manageDocumentTitle?: boolean;
   onClose: () => void;
-  onBusyChange?: (busy: boolean) => void;
+  onBusyChange?: (busy: boolean, operation?: DocumentBusyOperation) => void;
   onDirtyChange?: (hasUnsavedChanges: boolean) => void;
   onDocumentTitleChange?: (title: string) => void;
   onSaveTargetChange?: (change: PdfSaveTargetChange) => void;
+  /** The print options' switch for printHighlightUnderlines; without it the options are not offered. */
+  onPrintHighlightUnderlinesChange?: (underline: boolean) => void;
   /** The chrome is the document's, not a view's, so it stays with the first. */
   secondView?: boolean;
   showCloseButton?: boolean;
@@ -143,6 +148,8 @@ export const TabbedAppDocument = forwardRef<
     onOpenExternalLink,
     pickImageFile,
     pickMergePdfFile,
+    onPrintHighlightUnderlinesChange,
+    printHighlightUnderlines = false,
     printTarget = null,
     secondView = false,
     showCloseButton = true,
@@ -170,11 +177,29 @@ export const TabbedAppDocument = forwardRef<
   const [showAnnotations, setShowAnnotations] = useState(true);
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [sidebarTab, setSidebarTab] = useState<DocumentSidebarTab>("pages");
+  const [commentFocusRequest, setCommentFocusRequest] = useState<{
+    annotationId: string;
+    key: number;
+  } | null>(null);
+  // The selection toolbar's Comment button: the annotations list opens on this annotation's row, filters cleared so the row is there, with its comment field focused.
+  const requestAnnotationComment = useCallback((annotationId: string) => {
+    setAnnotationFilter(EMPTY_ANNOTATION_FILTER);
+    setSidebarTab("annotations");
+    setSidebarOpen(true);
+    setCommentFocusRequest((current) => ({
+      annotationId,
+      key: (current?.key ?? 0) + 1,
+    }));
+  }, []);
   const [sidebarWidth, setSidebarWidth] = useState(SIDEBAR_DEFAULT_WIDTH);
   const [annotationFilter, setAnnotationFilter] =
     useState<AnnotationListFilter>(EMPTY_ANNOTATION_FILTER);
   const [settingsToolKey, setSettingsToolKey] = useState<string | null>(null);
   const [pageMenuIndex, setPageMenuIndex] = useState<number | null>(null);
+  // The page a "choose size" blank page goes after, while its dialog is open.
+  const [pageSizeDialogAfter, setPageSizeDialogAfter] = useState<number | null>(
+    null,
+  );
   const [readOnlyState, setReadOnlyState] =
     useState<PdfDocumentEditorReadOnlyState>({
       canUnlockOriginal: false,
@@ -485,11 +510,7 @@ export const TabbedAppDocument = forwardRef<
           {readOnlyBannerReason ? (
             <ReadOnlyBanner
               canEditCopy={canEditReadOnlyCopy(readOnlyBannerReason)}
-              canUnlockOriginal={readOnlyState.canUnlockOriginal}
               onEnableEditing={() => documentEditorRef.current?.enableEditing()}
-              onUnlockOriginal={() =>
-                documentEditorRef.current?.unlockOriginal()
-              }
               reason={readOnlyBannerReason}
             />
           ) : null}
@@ -528,7 +549,9 @@ export const TabbedAppDocument = forwardRef<
         onToolChange={handleCoreToolChange}
         pickImageFile={pickImageFile}
         pickMergePdfFile={pickMergePdfFile}
+        printHighlightUnderlines={printHighlightUnderlines}
         printTarget={printTarget}
+        onRequestAnnotationComment={requestAnnotationComment}
         ref={documentEditorRef}
         secondView={secondView}
         showAnnotations={showAnnotations}
@@ -567,6 +590,7 @@ export const TabbedAppDocument = forwardRef<
                     bookmarked,
                   )
                 }
+                commentFocusRequest={commentFocusRequest}
                 onSetAnnotationComment={(annotationId, comment) =>
                   documentEditorRef.current?.setAnnotationComment(
                     annotationId,
@@ -592,9 +616,10 @@ export const TabbedAppDocument = forwardRef<
                       Promise.resolve(),
                   )
                 }
-                onMergePdf={() =>
-                  void documentEditorRef.current?.appendDocument()
+                onMergePdf={(afterPageIndex) =>
+                  void documentEditorRef.current?.appendDocument(afterPageIndex)
                 }
+                onAddPageOfSize={setPageSizeDialogAfter}
                 onMovePageDown={(pageIndex) =>
                   void runPageOperation(
                     documentEditorRef.current?.reorderPages(
@@ -646,7 +671,7 @@ export const TabbedAppDocument = forwardRef<
                   title="Show sidebar"
                   type="button"
                 >
-                  <ChevronRight size={18} />
+                  <ChevronRight size={20} />
                 </button>
               </div>
             ) : null}
@@ -703,6 +728,10 @@ export const TabbedAppDocument = forwardRef<
                       ? () => void documentEditorRef.current?.print()
                       : undefined
                   }
+                  onPrintHighlightUnderlinesChange={
+                    onPrintHighlightUnderlinesChange
+                  }
+                  printHighlightUnderlines={printHighlightUnderlines}
                   onSave={
                     view.saveAvailable
                       ? () => void documentEditorRef.current?.save()
@@ -797,11 +826,39 @@ export const TabbedAppDocument = forwardRef<
               </div>
             ) : null}
 
+            {pageSizeDialogAfter !== null ? (
+              <PageSizeDialog
+                confirmLabel="Add page"
+                initialSize={
+                  view.pageSize
+                    ? pointsToPageSizeMm(
+                        view.pageSize.width,
+                        view.pageSize.height,
+                      )
+                    : { widthMm: 210, heightMm: 297 }
+                }
+                onCancel={() => setPageSizeDialogAfter(null)}
+                onConfirm={(size) => {
+                  const afterIndex = pageSizeDialogAfter;
+                  setPageSizeDialogAfter(null);
+                  void runPageOperation(
+                    documentEditorRef.current?.insertPage(
+                      afterIndex,
+                      "after",
+                      "blank",
+                      pageSizeToPoints(size),
+                    ) ?? Promise.resolve(),
+                  );
+                }}
+                title="Add a blank page"
+              />
+            ) : null}
+
             {pendingExternalLink ? (
               <ExternalLinkDialog
                 link={pendingExternalLink}
                 onCancel={cancelExternalLink}
-                onOpen={(always) => confirmExternalLink({ always })}
+                onOpen={confirmExternalLink}
                 cancelButtonRef={externalLinkCancelButtonRef}
               />
             ) : null}

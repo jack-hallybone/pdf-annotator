@@ -133,7 +133,7 @@ test("pasted images driven past the byte budget stop the undo stack growing", as
   // Every push here is inside MAX_HISTORY_ENTRIES and none is a document entry, so the other bounds hold at every step while the megabytes only go up. Driven through commitAnnotations, because a bound the push path does not call is not a bound.
   const { result } = await mountLoadedModel();
   const model = () => result.current.model;
-  const stampBytes = 12 * 1024 * 1024;
+  const stampBytes = Math.ceil(MAX_IMAGE_HISTORY_TOTAL_BYTES / 6);
   const pushes = 8;
 
   let peak = 0;

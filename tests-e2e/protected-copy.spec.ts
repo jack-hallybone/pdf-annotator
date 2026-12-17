@@ -4,7 +4,7 @@ import { expect, test, type Page } from "@playwright/test";
 import { PDFDocument, PDFName } from "pdf-lib";
 import { detectReadOnlyReason } from "../src/pdfdocumenteditor/pdfProtection";
 
-// "Edit a copy" promises a copy that no longer claims what the original did, so the PDF/A claim or signature has to be gone from the very first file the copy writes, changed or not, and from then on the copy is an ordinary file. "Unlock original" makes the same promise of the original itself, which its saves go over.
+// "Edit a copy" promises a copy that no longer claims what the original did, so the PDF/A claim or signature has to be gone from the very first file the copy writes, changed or not, and from then on the copy is an ordinary file. It is the only choice offered: the copy can still be saved over the original with Save As.
 
 // Playwright cannot drive the File System Access picker; the shell's hidden input fires the same open path.
 const HIDDEN_FILE_INPUT = 'input[type="file"].tabbedapp-hidden-input';
@@ -55,46 +55,15 @@ for (const fixture of ["test-pdfa.pdf", "test-signed.pdf"]) {
 }
 
 for (const fixture of ["test-pdfa.pdf", "test-signed.pdf"]) {
-  test(`Unlock original saves ${fixture} over itself, as an ordinary file, even from a parked tab`, async ({
-    page,
-  }) => {
-    const original = await readFile(fixturePath(fixture));
-    await openFromDisk(page, fixture, original);
-    await page.getByRole("button", { name: "Unlock original" }).click();
-    await expect(page.getByText(READ_ONLY_TEXT)).toHaveCount(0);
-    await expect(page.getByText(/^Editing the original\./)).toBeVisible();
-    await expect(page.locator(TAB)).not.toContainText("copy");
-    await drawStroke(page);
-
-    // Parked unsaved behind a second tab, then back: still the original's tab, so Save writes it rather than asking where.
-    const other = test.info().outputPath("other.pdf");
-    await writeFile(other, await blankPdf());
-    await page.locator(HIDDEN_FILE_INPUT).setInputFiles(other);
-    await expect(page.locator(TAB)).toHaveCount(2);
-    await expect(page.locator(".page-jump-control")).toBeVisible();
-    const originalTab = page.getByRole("button", {
-      exact: true,
-      name: fixture,
-    });
-    await originalTab.click();
-    await expect(originalTab).toHaveAttribute("aria-pressed", "true");
-    await expect(page.locator(".page-jump-control")).toBeVisible();
-    await documentAction(page, "Save").click();
-
-    await expect
-      .poll(async () => (await savedBytes(page, fixture)).length)
-      .not.toBe(original.length);
-    expect(await pickerCalls(page)).toBe(0);
-    expect(
-      await detectReadOnlyReason(await savedBytes(page, fixture), null, false),
-    ).toBeNull();
-  });
-
   test(`Edit a copy of ${fixture} opened from disk never writes the original`, async ({
     page,
   }) => {
     const original = await readFile(fixturePath(fixture));
     await openFromDisk(page, fixture, original);
+    // Even with a file handle to save over, the original is not offered for editing in place.
+    await expect(
+      page.getByRole("button", { name: "Unlock original" }),
+    ).toHaveCount(0);
     await page.getByRole("button", { name: "Edit a copy" }).click();
     await drawStroke(page);
     await documentAction(page, "Save").click();
@@ -137,12 +106,6 @@ const READ_ONLY_TEXT = "open as read-only";
 
 function fixturePath(name: string) {
   return fileURLToPath(new URL(`../tests/fixtures/${name}`, import.meta.url));
-}
-
-async function blankPdf() {
-  const pdfDoc = await PDFDocument.create();
-  pdfDoc.addPage([300, 400]);
-  return pdfDoc.save();
 }
 
 // Through Open PDFs, the way a reader opens a file in Chromium, so the tab holds a handle to save over.

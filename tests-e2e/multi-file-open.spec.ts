@@ -198,3 +198,68 @@ async function stubLaunchQueue(
     { filesPerLaunch, payloads },
   );
 }
+
+test("a launched file whose first read fails is read again, and one never readable is reported, not dropped silently", async ({
+  page,
+}) => {
+  // bravo fails its first read only; charlie never reads.
+  await page.addInitScript(() => {
+    const getFile = FileSystemFileHandle.prototype.getFile;
+    let bravoFailed = false;
+    FileSystemFileHandle.prototype.getFile = function () {
+      if (this.name.includes("charlie")) {
+        return Promise.reject(
+          new DOMException("unreadable", "NotReadableError"),
+        );
+      }
+      if (this.name.includes("bravo") && !bravoFailed) {
+        bravoFailed = true;
+        return Promise.reject(new DOMException("busy", "NotReadableError"));
+      }
+      return getFile.call(this);
+    };
+  });
+  await stubLaunchQueue(page, { filesPerLaunch: 3 });
+  await page.goto("/");
+
+  await expect(page.locator(TAB)).toHaveText([/alpha/, /bravo/]);
+  await expect(
+    page.getByText("1 of the files you opened could not be read."),
+  ).toBeVisible();
+});
+
+test("a document view whose code fails to arrive the first time is fetched again, not left broken", async ({
+  page,
+}) => {
+  let failed = 0;
+  await page.route("**/*TabbedAppDocument*", async (route) => {
+    if (failed < 1) {
+      failed += 1;
+      await route.abort("aborted");
+      return;
+    }
+    await route.continue();
+  });
+  await stubLaunchQueue(page, { filesPerLaunch: 1 });
+  await page.goto("/");
+
+  await expect(page.locator(TAB)).toHaveText([/alpha/, /bravo/, /charlie/]);
+  await expect(page.getByText("This document failed to load.")).toHaveCount(0);
+  await expect(
+    page.locator(".pdfdocumenteditor-page canvas").first(),
+  ).toBeVisible();
+  expect(failed).toBe(1);
+});
+
+test("a tab whose view breaks does not hold up the files opened after it", async ({
+  page,
+}) => {
+  await page.route("**/*TabbedAppDocument*", (route) => route.abort("aborted"));
+  await stubLaunchQueue(page, { filesPerLaunch: 1 });
+  await page.goto("/");
+
+  // All three tabs open well inside the 30 s the busy watchdog would otherwise take.
+  await expect(page.locator(TAB)).toHaveText([/alpha/, /bravo/, /charlie/], {
+    timeout: 10_000,
+  });
+});

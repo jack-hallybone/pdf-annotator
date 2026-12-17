@@ -51,9 +51,12 @@ import {
   remapAnnotationSources,
   remapRemovedAnnotationSources,
   unwritableAnnotations,
-  writeAnnotatedPdf,
-  writePdfAnnotations,
 } from "./pdfWriter";
+import {
+  underlineHighlightsForPrintOffThread,
+  writeAnnotatedPdfOffThread,
+  writePdfAnnotationsOffThread,
+} from "./pdfWriterClient";
 import type { WrittenAnnotationSources } from "./pdfWriter";
 import {
   addBlankPageAt,
@@ -154,6 +157,12 @@ type DocumentEditorAncillaryState = {
   removedAnnotationSourceIds: string[];
   shouldImportAnnotations: boolean;
 };
+
+// A save is reported as such so the shell's watchdog for a document that never reports back leaves it alone: a save of a large file runs in a worker and always settles, however long it takes, and unlocking the controls part-way through only invited a second save or a tab switch in the middle of the write.
+export type DocumentBusyOperation = "save";
+
+// Gives each failed in-place save its own notice key, so two documents failing at once keep a notice each.
+let saveFailureNoticeCount = 0;
 
 // `operation` is applied to the current bytes to reach this entry's state.
 export type PdfDocumentEditorHistorySnapshot = {
@@ -256,7 +265,7 @@ type DocumentModelOptions = PdfDocumentEditorCapabilities & {
   emptyTitle?: string;
   initialSession?: SensitivePdfDocumentEditorSession | null;
   manageDocumentTitle?: boolean;
-  onBusyChange?: (busy: boolean) => void;
+  onBusyChange?: (busy: boolean, operation?: DocumentBusyOperation) => void;
   onClose: () => void;
   onDirtyChange?: (hasUnsavedChanges: boolean) => void;
   onDocumentReplaced?: () => void;
@@ -294,6 +303,7 @@ export function useDocumentModel({
   onToolChange,
   pickImageFile,
   pickMergePdfFile,
+  printHighlightUnderlines = false,
   printTarget = null,
   showAnnotations = true,
   source,
@@ -1160,18 +1170,21 @@ export function useDocumentModel({
     setCleanWorkSignature(signature);
   }
 
-  function setCurrentBusy(nextBusy: boolean) {
+  function setCurrentBusy(
+    nextBusy: boolean,
+    operation?: DocumentBusyOperation,
+  ) {
     busyRef.current = nextBusy;
-    onBusyChange?.(nextBusy);
+    onBusyChange?.(nextBusy, nextBusy ? operation : undefined);
     setBusy(nextBusy);
   }
 
-  function beginBusyOperation() {
+  function beginBusyOperation(operation?: DocumentBusyOperation) {
     if (busyRef.current) {
       return false;
     }
 
-    setCurrentBusy(true);
+    setCurrentBusy(true, operation);
     return true;
   }
 
@@ -2577,7 +2590,8 @@ export function useDocumentModel({
     }
   }
 
-  async function handleMergePdf() {
+  // Brings another PDF's pages in after `afterPageIndex`: by default at the end.
+  async function handleMergePdf(afterPageIndex?: number) {
     await runStructuralEdit({
       allowed: Boolean(mergePdfVisible && pickMergePdfFile && pages.length > 0),
       failureMessage: "Could not merge this PDF.",
@@ -2623,7 +2637,11 @@ export function useDocumentModel({
           insertAt,
           insertedPageCount,
           renames: mergeRenames,
-        } = await mergePdfAfterPage(bytes, mergeFile.bytes, pages.length - 1);
+        } = await mergePdfAfterPage(
+          bytes,
+          mergeFile.bytes,
+          afterPageIndex ?? pages.length - 1,
+        );
         return {
           activePage: primaryActivePageIndex(),
           bytes: nextBytes,
@@ -2696,6 +2714,8 @@ export function useDocumentModel({
     pageIndex = primaryActivePageIndex(),
     position: "before" | "after" = "after",
     kind: "blank" | "lined" = "blank",
+    // PDF units; left out, the page takes the size of the page it is added beside.
+    size?: [number, number],
   ) {
     await runStructuralEdit({
       allowed: true,
@@ -2711,7 +2731,7 @@ export function useDocumentModel({
         const nextBytes =
           kind === "lined"
             ? await addLinedPageAt(bytes, insertIndex, pageIndex)
-            : await addBlankPageAt(bytes, insertIndex, pageIndex);
+            : await addBlankPageAt(bytes, insertIndex, pageIndex, size);
         return {
           activePage: insertIndex,
           bytes: nextBytes,
@@ -2870,7 +2890,7 @@ export function useDocumentModel({
       !pdfBytes ||
       // The UI hides Save for a password-protected file, but a stale readOnlyReason or a caller that skips the UI must not still write its decrypted content out under the writer's own authority.
       !canCreateOutputCopy(readOnlyReason) ||
-      !beginBusyOperation()
+      !beginBusyOperation("save")
     ) {
       return false;
     }
@@ -2905,10 +2925,16 @@ export function useDocumentModel({
           }
           return true;
         } catch (error) {
-          // Before the Save As dialog opens, so the dialog makes sense.
-          showNotice(inPlaceSaveFailureNotice(error), {
-            tone: "danger",
-          });
+          // One notice for the whole failure: raised now, before the Save As dialog opens, so the dialog makes sense, then replaced by the same failure plus how it ended. It stays until dismissed, so the reason can be read and reported.
+          const failure = inPlaceSaveFailureNotice(error);
+          const noticeKey = `in-place-save-failure:${(saveFailureNoticeCount += 1)}`;
+          const failureNotice = (outcome: string, tone: "danger" | "warning") =>
+            showNotice(`${failure} ${outcome}`.trim(), {
+              durationMs: null,
+              key: noticeKey,
+              tone,
+            });
+          failureNotice("", "danger");
           const originalFileState = originalFileStateAfterSaveFailure(error);
 
           const saveAsResult = await savePdfAs(
@@ -2916,20 +2942,22 @@ export function useDocumentModel({
             fileName,
           );
           if (saveAsResult === "saved") {
-            showNotice(`Saved to a new file. ${originalFileState}`, {
-              tone: "warning",
-            });
+            failureNotice(
+              `Saved to a new file instead. ${originalFileState}`,
+              "warning",
+            );
             return true;
           }
           if (saveAsResult === "unavailable") {
             await downloadPdfBytes(savedBytes, annotatedName(fileName));
-            showNotice(`Downloaded a copy instead. ${originalFileState}`, {
-              tone: "warning",
-            });
+            failureNotice(
+              `Downloaded a copy instead. ${originalFileState}`,
+              "warning",
+            );
           } else {
-            showNotice(
+            failureNotice(
               `Save cancelled. ${originalFileState} Your changes are still here.`,
-              { tone: "warning" },
+              "danger",
             );
           }
           return false;
@@ -2969,7 +2997,7 @@ export function useDocumentModel({
     if (
       !pdfBytes ||
       !canCreateOutputCopy(readOnlyReason) ||
-      !beginBusyOperation()
+      !beginBusyOperation("save")
     ) {
       return false;
     }
@@ -3003,7 +3031,7 @@ export function useDocumentModel({
     if (
       !pdfBytes ||
       !canCreateOutputCopy(readOnlyReason) ||
-      !beginBusyOperation()
+      !beginBusyOperation("save")
     ) {
       return false;
     }
@@ -3104,7 +3132,7 @@ export function useDocumentModel({
     if (
       !pdfBytes ||
       !canCreateOutputCopy(readOnlyReason) ||
-      !beginBusyOperation()
+      !beginBusyOperation("save")
     ) {
       return;
     }
@@ -3165,7 +3193,7 @@ export function useDocumentModel({
         throw error;
       }
 
-      const bytes = await writePdfAnnotations(
+      const bytes = await writePdfAnnotationsOffThread(
         pdfBytes,
         annotationsToWrite.filter(
           (annotation) => !unwritable.annotationIds.has(annotation.id),
@@ -3283,18 +3311,22 @@ export function useDocumentModel({
       };
     }
 
-    const written = await writeAnnotatedPdf(pdfBytes, annotationsToWrite, {
-      replaceAnnotationSourceIds,
-      replacePageIndexes,
-      onMalformedExistingAnnotations: reportMalformedAnnotations,
-      // Same posture as the copy path's own omission notice above: saved rather than aborted, but counted and said out loud rather than left for the reader to notice was missing.
-      onUnwritablePageIndex: (count) => {
-        showNotice(
-          `${count} annotation${count === 1 ? "" : "s"} could not be saved because ${count === 1 ? "it refers" : "they refer"} to a page this file no longer has. Everything else was saved.`,
-          { tone: "danger" },
-        );
+    const written = await writeAnnotatedPdfOffThread(
+      pdfBytes,
+      annotationsToWrite,
+      {
+        replaceAnnotationSourceIds,
+        replacePageIndexes,
+        onMalformedExistingAnnotations: reportMalformedAnnotations,
+        // Same posture as the copy path's own omission notice above: saved rather than aborted, but counted and said out loud rather than left for the reader to notice was missing.
+        onUnwritablePageIndex: (count) => {
+          showNotice(
+            `${count} annotation${count === 1 ? "" : "s"} could not be saved because ${count === 1 ? "it refers" : "they refer"} to a page this file no longer has. Everything else was saved.`,
+            { tone: "danger" },
+          );
+        },
       },
-    });
+    );
     return { ...written, annotations: annotationsForOutput };
   }
 
@@ -3303,11 +3335,19 @@ export function useDocumentModel({
       throw new Error("No PDF is open.");
     }
 
-    return showAnnotations
-      ? currentPdfOutputBytes()
-      : writePdfAnnotations(pdfBytes, [], {
-          removeAllAnnotations: true,
-        });
+    if (!showAnnotations) {
+      return writePdfAnnotationsOffThread(pdfBytes, [], {
+        removeAllAnnotations: true,
+      });
+    }
+    const bytes = await currentPdfOutputBytes();
+    // A second pass over the file, so only when there is a highlight for it to find.
+    return printHighlightUnderlines &&
+      annotationsRef.current.some(
+        (annotation) => annotation.kind === "textHighlight",
+      )
+      ? underlineHighlightsForPrintOffThread(bytes)
+      : bytes;
   }
   function handleEnableEditing() {
     if (!canEditReadOnlyCopy(readOnlyReason)) {

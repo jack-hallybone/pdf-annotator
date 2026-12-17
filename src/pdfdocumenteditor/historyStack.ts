@@ -24,8 +24,9 @@ import type {
 export const MAX_HISTORY_ENTRIES = 20;
 export const MAX_DOCUMENT_HISTORY_ENTRIES = 5;
 const MAX_DOCUMENT_HISTORY_TOTAL_BYTES = 128 * 1024 * 1024;
-/* The one bound that reads an annotation's payload: an image stamp carries its PNG as base64, which a count of versions cannot see. */
-export const MAX_IMAGE_HISTORY_TOTAL_BYTES = 64 * 1024 * 1024;
+/* The one bound that reads an annotation's payload: an image stamp carries its image as base64, which a count of versions cannot see. */
+// Room for a few full-resolution photos (imageImport.ts keeps them whole), each counted once however many steps name it.
+export const MAX_IMAGE_HISTORY_TOTAL_BYTES = 192 * 1024 * 1024;
 
 export function annotationHistorySignature(annotations: PdfAnnotation[]) {
   return createWorkSignature("", annotations);

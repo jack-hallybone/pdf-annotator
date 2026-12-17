@@ -10,9 +10,6 @@ import { safePdfExternalUrl } from "../pdfdocumenteditor/pdfLinks";
 import type { ShowNoticeOptions } from "./useTabbedAppNotices";
 
 export type PendingExternalLink = {
-  trustKey: string;
-  // What `trustKey` covers, in words, derived beside the key so what the user is told cannot drift from what is stored.
-  trustScopeLabel: string;
   // Never the raw PDF url: this is sanitized, and is the same string both the dialog renders and openExternalLink opens.
   url: string;
 };
@@ -28,13 +25,13 @@ type ExternalLinksApi = {
   pendingExternalLink: PendingExternalLink | null;
   cancelButtonRef: RefObject<HTMLButtonElement | null>;
   requestExternalLink: (url: string) => void;
-  confirmExternalLink: (options?: { always?: boolean }) => void;
+  confirmExternalLink: () => void;
   cancelExternalLink: () => void;
-  // Clears the confirmation dialog and the per-document trust list.
+  // Clears the confirmation dialog.
   reset: () => void;
 };
 
-// A PDF-embedded link is never opened silently, and the trust list "always" writes to is per-document, in memory, and never persisted.
+// A PDF-embedded link is never opened silently: every one is confirmed, with the address it will open shown. There is no "always allow" for a site or address - a confirmation that is sometimes skipped is one the reader cannot rely on.
 export function useExternalLinks({
   onOpenExternalLink,
   fileName,
@@ -43,9 +40,6 @@ export function useExternalLinks({
 }: ExternalLinksParams): ExternalLinksApi {
   const [pendingExternalLink, setPendingExternalLink] =
     useState<PendingExternalLink | null>(null);
-  const [trustedExternalLinkKeys, setTrustedExternalLinkKeys] = useState<
-    string[]
-  >([]);
   const cancelButtonRef = useRef<HTMLButtonElement | null>(null);
 
   const openExternalLink = useCallback(
@@ -79,55 +73,34 @@ export function useExternalLinks({
     [onOpenExternalLink, fileName, sourceIdRef, showNotice],
   );
 
-  const requestExternalLink = useCallback(
-    (url: string) => {
-      const link = externalLinkRequest(url);
-      if (!link) {
-        return;
-      }
+  const requestExternalLink = useCallback((url: string) => {
+    const link = externalLinkRequest(url);
+    if (!link) {
+      return;
+    }
 
-      if (
-        trustedExternalLinkKeys.includes(link.trustKey) &&
-        !mailtoNeedsPrompt(link.url)
-      ) {
-        void openExternalLink(link.url);
-        return;
-      }
-
-      setPendingExternalLink(link);
-    },
-    [trustedExternalLinkKeys, openExternalLink],
-  );
+    setPendingExternalLink(link);
+  }, []);
 
   const cancelExternalLink = useCallback(() => {
     setPendingExternalLink(null);
   }, []);
 
-  const confirmExternalLink = useCallback(
-    ({ always = false }: { always?: boolean } = {}) => {
-      // Read the pending link inside the updater so this callback needn't depend on it (a stale closure would confirm the wrong link).
-      setPendingExternalLink((link) => {
-        if (!link) {
-          return null;
-        }
+  // The link the dialog shows now, read by confirm so it needn't depend on the state (a stale closure would confirm the wrong link). Not read inside a state updater: React may run an updater twice, and the link would open twice.
+  const pendingExternalLinkRef = useRef<PendingExternalLink | null>(null);
+  pendingExternalLinkRef.current = pendingExternalLink;
 
-        if (always) {
-          setTrustedExternalLinkKeys((current) =>
-            current.includes(link.trustKey)
-              ? current
-              : [...current, link.trustKey],
-          );
-        }
-        void openExternalLink(link.url);
-        return null;
-      });
-    },
-    [openExternalLink],
-  );
+  const confirmExternalLink = useCallback(() => {
+    const link = pendingExternalLinkRef.current;
+    pendingExternalLinkRef.current = null;
+    setPendingExternalLink(null);
+    if (link) {
+      void openExternalLink(link.url);
+    }
+  }, [openExternalLink]);
 
   const reset = useCallback(() => {
     setPendingExternalLink(null);
-    setTrustedExternalLinkKeys([]);
   }, []);
 
   // While the dialog is open, focus Cancel and let Escape dismiss. Never Open: Enter on a link opens this dialog, and that key held down repeats into whatever it focuses.
@@ -165,39 +138,7 @@ function externalLinkRequest(url: string): PendingExternalLink | null {
     return null;
   }
 
-  try {
-    const parsed = new URL(safeUrl);
-    if (parsed.protocol === "mailto:") {
-      // Per recipient list, never per scheme: a blanket `mailto:` key would let one approved address approve every other mailto in the document.
-      return {
-        trustKey: `mailto:${parsed.pathname}`,
-        trustScopeLabel: parsed.pathname,
-        url: safeUrl,
-      };
-    }
-
-    return {
-      trustKey: parsed.origin,
-      trustScopeLabel: parsed.origin,
-      url: safeUrl,
-    };
-  } catch {
-    return null;
-  }
-}
-
-// A mailto trust key covers the address part alone, but the query can name recipients too (to, cc, bcc, reply-to, or a field a mail client knows and this list does not), so a trusted mail link still asks unless its query carries nothing but these.
-const SILENT_MAILTO_FIELDS = new Set(["subject", "body"]);
-
-function mailtoNeedsPrompt(url: string) {
-  const parsed = new URL(url);
-  // URLSearchParams has decoded each name, so a percent-encoded, padded or differently cased "bcc" is still caught.
-  return (
-    parsed.protocol === "mailto:" &&
-    [...parsed.searchParams.keys()].some(
-      (name) => !SILENT_MAILTO_FIELDS.has(name.trim().toLowerCase()),
-    )
-  );
+  return { url: safeUrl };
 }
 
 function openExternalLinkInNewTab(url: string) {

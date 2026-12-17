@@ -15,16 +15,36 @@ import { cleanup } from "@testing-library/react";
 // outcome an ordinary file gets - so the gate is transparent. Its refusal of a read that
 // overruns is covered off jsdom, in tests/pdf-decompression-bomb.test.ts (the in-process
 // bound) and tests-e2e/decompression-bomb.spec.ts (the worker gate, in real Chromium).
+//
+// The save worker (src/pdfdocumenteditor/pdfWriter.worker.ts) gets the same treatment: the
+// stand-in runs the very job function the worker runs, on a structured clone of the message
+// as a real worker would receive it, so the tests still cover what crosses the thread.
 class ReadWithinTimeWorker {
   private readonly onMessage: Array<(event: { data: unknown }) => void> = [];
+  private readonly runsSaveJobs: boolean;
+  constructor(url: URL | string) {
+    this.runsSaveJobs = String(url).includes("pdfWriter.worker");
+  }
   addEventListener(type: string, listener: (event: { data: unknown }) => void) {
     if (type === "message") this.onMessage.push(listener);
   }
   removeEventListener() {}
-  postMessage() {
-    queueMicrotask(() => {
-      for (const listener of this.onMessage) listener({ data: "read" });
-    });
+  postMessage(message: unknown) {
+    const reply = (data: unknown) => {
+      for (const listener of this.onMessage) listener({ data });
+    };
+    if (this.runsSaveJobs) {
+      void import("../src/pdfdocumenteditor/pdfWriterJob").then(
+        async ({ runPdfWorkerJob }) =>
+          reply(
+            structuredClone(
+              await runPdfWorkerJob(structuredClone(message) as never),
+            ),
+          ),
+      );
+      return;
+    }
+    queueMicrotask(() => reply("read"));
   }
   terminate() {}
 }

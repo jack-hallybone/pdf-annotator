@@ -5,6 +5,8 @@ export type PdfDocumentEditorNoticeOptions = {
   /** Milliseconds before the notice removes itself; `null` means never. */
   durationMs?: number | null;
   tone?: PdfDocumentEditorNoticeTone;
+  /** A notice raised with the same key replaces this one rather than stacking beside it: one operation, one notice, however its outcome changes. */
+  key?: string;
 };
 
 export type PdfDocumentEditorNoticeReporter = (

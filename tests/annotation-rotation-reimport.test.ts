@@ -25,6 +25,8 @@ import {
 import { writePdfAnnotations } from "../src/pdfdocumenteditor/pdfWriter";
 import type { PdfAnnotation } from "../src/pdfdocumenteditor/types";
 import { loadTestPdf, readFixture } from "./pdfTestUtils";
+import { jpegForPdf } from "../src/pdfdocumenteditor/jpegPassthrough";
+import { EXIF_6_JPEG_BASE64 } from "./fixtures-jpeg";
 
 // annotationImport.ts imports `pdfjs-dist`, whose browser build touches `DOMMatrix` at module top level, so the polyfills are installed first and the module is loaded with a dynamic import, which is not hoisted.
 installBrowserPolyfills();
@@ -215,6 +217,142 @@ test("image-stamp rotation survives a write -> reimport round trip, pixels inclu
       );
     }
   }
+});
+
+test("a cropped JPEG photo reopens as the same JPEG bytes, crop and turn included", async () => {
+  const bytes = await readFixture("test-annotated.pdf");
+  const jpeg = jpegForPdf(
+    new Uint8Array(Buffer.from(EXIF_6_JPEG_BASE64, "base64")),
+  );
+  assert.ok(jpeg);
+  const imageData = Buffer.from(jpeg.bytes).toString("base64");
+  const crop = { left: 0.25, top: 0, right: 0, bottom: 0.5 };
+
+  for (const rotation of [0, 90] as const) {
+    const id = `reimport-photo-${rotation}`;
+    const rect = { x1: 100, y1: 500, x2: 160, y2: 540 };
+    const stamp: PdfAnnotation = {
+      id,
+      comment: "",
+      crop,
+      heightPx: 4,
+      imageData,
+      kind: "imageStamp",
+      mimeType: "image/jpeg",
+      pageIndex: 0,
+      rect,
+      rotation,
+      widthPx: 8,
+    };
+
+    const output = await writePdfAnnotations(bytes, [stamp], {
+      replaceAnnotationSourceIds: [id],
+      replacePageIndexes: [0],
+    });
+    const found = await findAnnotationById(output, 0, id);
+    assert.ok(found, `${id}: annotation not found in output`);
+
+    const extracted = await extractStampImage(output, 0, found!);
+    assert.ok(extracted, `${id}: extraction failed`);
+    assert.equal(extracted!.mimeType, "image/jpeg");
+    assert.equal(extracted!.imageData, imageData, "the JPEG was re-encoded");
+    assert.deepEqual(extracted!.crop, crop);
+    assert.equal(extracted!.rotation, rotation);
+    assertRectsClose(extracted!.rect, rect, `${id}: recovered rect`);
+  }
+});
+
+test("the photos one opened PDF may hold in memory are capped in bytes, not only pixels", async () => {
+  // A few pixels followed by 30 MiB the parser keeps: pixels alone would let every copy through.
+  const jpeg = jpegForPdf(
+    new Uint8Array(Buffer.from(EXIF_6_JPEG_BASE64, "base64")),
+  )!;
+  const padded = new Uint8Array(jpeg.bytes.length + 30 * 1024 * 1024);
+  padded.set(jpeg.bytes);
+  const id = "heavy-photo";
+  const written = await writePdfAnnotations(
+    await readFixture("test-annotated.pdf"),
+    [
+      {
+        id,
+        comment: "",
+        heightPx: 4,
+        imageData: Buffer.from(padded).toString("base64"),
+        kind: "imageStamp",
+        mimeType: "image/jpeg",
+        pageIndex: 0,
+        rect: { x1: 100, y1: 500, x2: 160, y2: 540 },
+        widthPx: 8,
+      },
+    ],
+    { replaceAnnotationSourceIds: [id], replacePageIndexes: [0] },
+  );
+
+  // Five annotations naming the one image stream: the file stays one image heavy, the memory it asks for is five.
+  const pdfDoc = await loadTestPdf(written);
+  const found = (await findAnnotationById(written, 0, id))!;
+  const annots = pdfDoc.getPage(0).node.Annots()!;
+  const original = pdfDoc.context.lookup(
+    PDFRef.of(Number.parseInt(found.id, 10)),
+    PDFDict,
+  );
+  const refs = [found.id];
+  for (let copy = 1; copy < 5; copy += 1) {
+    const clone = original.clone(pdfDoc.context);
+    clone.set(PDFName.of("NM"), PDFString.of(`${id}-${copy}`));
+    const ref = pdfDoc.context.register(clone);
+    annots.push(ref);
+    refs.push(`${ref.objectNumber}R`);
+  }
+  const bytes = await pdfDoc.save();
+
+  const kept = [];
+  for (const [index, ref] of refs.entries()) {
+    kept.push(
+      await extractStampImage(
+        bytes,
+        0,
+        { id: ref, rect: found.rect } as never,
+        `copy-${index}`,
+      ),
+    );
+  }
+  // About 40 MiB of base64 each against a 128 MiB cap: three fit, and the rest stay read-only.
+  assert.deepEqual(kept.map(Boolean), [true, true, true, false, false]);
+});
+
+test("a crop key this app could not have written leaves the stamp read-only", async () => {
+  const bytes = await readFixture("test-annotated.pdf");
+  const id = "reimport-bad-crop";
+  const stamp: PdfAnnotation = {
+    id,
+    comment: "",
+    crop: { left: 0.25, top: 0, right: 0, bottom: 0 },
+    heightPx: 2,
+    imageData: RED_2X2_PNG_BASE64,
+    kind: "imageStamp",
+    mimeType: "image/png",
+    pageIndex: 0,
+    rect: { x1: 100, y1: 500, x2: 140, y2: 600 },
+    widthPx: 2,
+  };
+  const output = await writePdfAnnotations(bytes, [stamp], {
+    replaceAnnotationSourceIds: [id],
+    replacePageIndexes: [0],
+  });
+
+  const pdfDoc = await loadTestPdf(output);
+  const annots = pdfDoc.getPage(0).node.Annots()!;
+  for (let index = 0; index < annots.size(); index += 1) {
+    const dict = pdfDoc.context.lookup(annots.get(index), PDFDict);
+    if (dict.get(PDFName.of("PANN_Crop"))) {
+      dict.set(PDFName.of("PANN_Crop"), pdfDoc.context.obj([0.9, 0, 0.5, 0]));
+    }
+  }
+  const tampered = await pdfDoc.save();
+  const found = await findAnnotationById(tampered, 0, id);
+  assert.ok(found);
+  assert.equal(await extractStampImage(tampered, 0, found!), null);
 });
 
 test("freeText rotation survives a write -> reimport round trip", async () => {

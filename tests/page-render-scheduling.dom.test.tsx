@@ -4,6 +4,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
   promotePendingPageTasks,
+  runInPageRenderSlot,
   schedulePromotableTask,
   type PendingPageTask,
 } from "../src/pdfdocumenteditor/pageRenderScheduling";
@@ -115,4 +116,79 @@ test("no render effect depends on renderPriority", () => {
     "an effect that re-runs on a priority change tears down the canvas it " +
       "already painted; promote the pending task instead",
   );
+});
+
+test("work held for when its page comes near runs only on promotion", async () => {
+  const pending = new Set<PendingPageTask>();
+  let runs = 0;
+  schedulePromotableTask(pending, "whenNear", () => {
+    runs += 1;
+  });
+  await new Promise((resolve) => setTimeout(resolve, 1300));
+  assert.equal(runs, 0, "no timer or idle callback starts it");
+  promotePendingPageTasks(pending);
+  assert.equal(runs, 1);
+});
+
+// A fast scroll used to start a render for every page it passed, and the page it stopped on waited behind them all.
+test("one page render runs at a time, the most visible waiting page next, and a page given up never starts", async () => {
+  const started: string[] = [];
+  const finishers = new Map<string, () => void>();
+  const render = (name: string) => () => {
+    started.push(name);
+    return new Promise<void>((resolve) => finishers.set(name, resolve));
+  };
+  const priorities: Record<string, "visible" | "near" | "idle"> = {
+    first: "visible",
+    idle: "idle",
+    gone: "visible",
+    visible: "visible",
+  };
+  const slot = (name: string) =>
+    runInPageRenderSlot(() => priorities[name], render(name));
+
+  slot("first");
+  await flush();
+  assert.deepEqual(started, ["first"]);
+
+  slot("idle");
+  const giveUpGone = slot("gone");
+  slot("visible");
+  giveUpGone();
+  await flush();
+  assert.deepEqual(started, ["first"], "the others wait for the slot");
+
+  finishers.get("first")!();
+  await flush();
+  assert.deepEqual(started, ["first", "visible"]);
+
+  finishers.get("visible")!();
+  await flush();
+  assert.deepEqual(started, ["first", "visible", "idle"]);
+  finishers.get("idle")!();
+  await flush();
+  assert.ok(!started.includes("gone"));
+});
+
+test("giving up a running render frees its slot at once", async () => {
+  const started: string[] = [];
+  const leave = runInPageRenderSlot(
+    () => "visible",
+    () => {
+      started.push("stuck");
+      return new Promise<void>(() => undefined);
+    },
+  );
+  await flush();
+  runInPageRenderSlot(
+    () => "visible",
+    async () => {
+      started.push("next");
+    },
+  );
+  await flush();
+  assert.deepEqual(started, ["stuck"]);
+  leave();
+  await flush();
+  assert.deepEqual(started, ["stuck", "next"]);
 });

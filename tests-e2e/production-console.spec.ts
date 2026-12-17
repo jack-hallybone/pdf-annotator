@@ -180,6 +180,38 @@ test("the built app loads with a silent console and fetches each asset once", as
   }
 });
 
+// The document view is a chunk of its own, and the browser answers every later import of an address that once failed with the same failure, so the retry has to work on the built chunk's real address, not only on the dev server's.
+test("a document view chunk that fails to arrive once is fetched again, and the document opens", async ({
+  page,
+}) => {
+  let aborted = 0;
+  await page.route(
+    /\/assets\/TabbedAppDocument-[^/?]+\.js$/u,
+    async (route) => {
+      if (aborted === 0) {
+        aborted += 1;
+        await route.abort("aborted");
+        return;
+      }
+      await route.continue();
+    },
+  );
+  await page.goto(`${origin}${BASE}/`);
+  await page
+    .locator('input[type="file"].tabbedapp-hidden-input')
+    .setInputFiles({
+      name: "linked.pdf",
+      mimeType: "application/pdf",
+      buffer: await linkedPdf(),
+    });
+
+  await expect(
+    page.locator(".pdfdocumenteditor-page canvas").first(),
+  ).toBeVisible();
+  await expect(page.getByText("This document failed to load.")).toHaveCount(0);
+  expect(aborted).toBe(1);
+});
+
 // Enter on a link opens its confirmation dialog, and the same key held down goes on repeating into whatever the dialog focuses. On the built artifact because in development StrictMode runs the dialog's focus trap a second time, which leaves focus on its first button whichever one the dialog asked for.
 test("holding Enter on a link opens its dialog, never the link", async ({
   page,

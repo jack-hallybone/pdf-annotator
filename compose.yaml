@@ -32,8 +32,13 @@ services:
     environment:
       - BASE_PATH
       - VITE_SITE_URL
-    # xvfb-run, not a bare verify:run: headless Chromium ships no PDF viewer at all, so tests-e2e/print.spec.ts runs headed and needs a real display. Every other spec keeps running headless as before.
-    command: sh -c "npm ci && xvfb-run --auto-servernum npm run verify:run"
+    # Its own node_modules, at the snapshot scripts/verify-snapshot.sh runs in: one shared with build and preview was reinstalled under it whenever either started, and they install for a different image besides.
+    volumes:
+      - .:/app
+      - verify_node_modules:/work/node_modules
+    # On a snapshot of the tree (see scripts/verify-snapshot.sh), under xvfb-run, not a bare verify:run: headless Chromium ships no PDF viewer at all, so tests-e2e/print.spec.ts runs headed and needs a real display. Every other spec keeps running headless as before.
+    command: sh scripts/verify-snapshot.sh
 
 volumes:
   node_modules:
+  verify_node_modules:

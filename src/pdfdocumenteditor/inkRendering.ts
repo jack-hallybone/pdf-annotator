@@ -255,6 +255,11 @@ export function eraseInkCanvasPaths({
 }
 
 // Every page on or near the screen has three of these layers, each as large as the page at up to twice its resolution, and most pages carry no ink or highlight at all: an empty layer keeps no pixels, and the next render with something to draw sizes it again.
+/** Gives up the canvas's bitmap; the next draw sizes it again. */
+export function releaseDisplayCanvas(canvas: HTMLCanvasElement | null) {
+  releaseEmptyLayer(canvas);
+}
+
 function releaseEmptyLayer(canvas: HTMLCanvasElement | null) {
   if (canvas && (canvas.width !== 0 || canvas.height !== 0)) {
     releaseCanvasBuffer(canvas);

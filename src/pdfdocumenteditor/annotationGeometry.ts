@@ -1,3 +1,4 @@
+import { visiblePixelSize } from "./imageCrop";
 import { clamp } from "./viewerConfig";
 import { FREE_TEXT_MAX_WIDTH, FREE_TEXT_MIN_WIDTH } from "./freeTextLayout";
 import type { PdfAnnotation, PdfPoint, PdfRect } from "./types";
@@ -133,10 +134,12 @@ export function resizeImageStampToHeight(
   };
 }
 
+// Of the part that shows: a crop changes the shape `rect` keeps.
 export function imageStampAspectRatio(
   annotation: Extract<PdfAnnotation, { kind: "imageStamp" }>,
 ) {
-  return Math.max(0.01, annotation.widthPx / Math.max(1, annotation.heightPx));
+  const visible = visiblePixelSize(annotation);
+  return Math.max(0.01, visible.width / visible.height);
 }
 
 export function normalizedRect(rect: PdfRect): PdfRect {

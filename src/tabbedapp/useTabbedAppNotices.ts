@@ -84,7 +84,7 @@ export function useTabbedAppNotices({
   );
 
   const showNotice = useCallback(
-    (message: string, { durationMs, tone }: ShowNoticeOptions = {}) => {
+    (message: string, { durationMs, tone, key }: ShowNoticeOptions = {}) => {
       const life =
         durationMs === undefined
           ? defaultDurationFor(tone, defaultDurationMs)
@@ -95,13 +95,16 @@ export function useTabbedAppNotices({
       setNotices((current) => {
         const next: TabbedAppNotice[] = [];
         for (const notice of current) {
-          if (notice.message === message) {
+          if (
+            notice.message === message ||
+            (key !== undefined && notice.key === key)
+          ) {
             clearTimer(notice.id);
           } else {
             next.push(notice);
           }
         }
-        next.push({ id, message, tone });
+        next.push({ id, message, tone, ...(key === undefined ? {} : { key }) });
         return next;
       });
 

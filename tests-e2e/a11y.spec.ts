@@ -12,12 +12,7 @@ const fixturePath = fixture("test-annotated.pdf");
 const HIDDEN_FILE_INPUT = 'input[type="file"].tabbedapp-hidden-input';
 
 // WCAG 2.2 SC 2.5.8 sets 24x24 CSS px. Its spacing exception needs every neighbour's geometry, so exempt targets are listed with their reason.
-const TARGET_SIZE_EXEMPT: { selector: string; why: string }[] = [
-  {
-    selector: '.external-link-always input[type="checkbox"]',
-    why: "a native checkbox at the browser's own size, which SC 2.5.8 exempts as a user-agent control; the label around it takes the click too, so the whole line is its target",
-  },
-];
+const TARGET_SIZE_EXEMPT: { selector: string; why: string }[] = [];
 
 // PDF.js's text layer is a transparent copy of the page's text over the canvas, so its 1:1 contrast is the point. Skipped wholesale rather than listed, because it is one element per text run.
 const PDF_DOCUMENT_CONTENT = ".textLayer";
@@ -71,19 +66,19 @@ const DOCUMENT_STATES: { name: string; open: (page: Page) => Promise<void> }[] =
       },
     },
     {
-      name: "read-only banner (PDF/A) with Unlock original",
+      name: "read-only banner (PDF/A) opened from disk",
       open: async (page) => {
         await stubOpenFilePicker(page, "test-pdfa.pdf");
         await page.goto("/");
         await page.getByRole("button", { name: "Open PDFs" }).click();
         await expect(
-          page.getByRole("button", { name: "Unlock original" }),
+          page.getByRole("button", { name: "Edit a copy" }),
         ).toBeVisible();
       },
     },
   ];
 
-// Only a file opened through Open PDFs carries a handle to save over, never one from the hidden input, and only that file is offered Unlock original. Nothing is written here.
+// Only a file opened through Open PDFs carries a handle to save over, never one from the hidden input. Nothing is written here.
 async function stubOpenFilePicker(page: Page, name: string) {
   const bytes = Array.from(await readFile(fixture(name)));
   await page.addInitScript(
@@ -212,6 +207,14 @@ const OVERLAY_STATES: { name: string; open: (page: Page) => Promise<void> }[] =
         await openDocument(page);
         await page.getByRole("button", { name: "Zoom settings" }).click();
         await expect(page.locator(".zoom-popover")).toBeVisible();
+      },
+    },
+    {
+      name: "print options popover",
+      open: async (page) => {
+        await openDocument(page);
+        await page.getByRole("button", { name: "Print options" }).click();
+        await expect(page.locator(".print-options-popover")).toBeVisible();
       },
     },
     {

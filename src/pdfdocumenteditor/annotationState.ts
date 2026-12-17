@@ -181,6 +181,14 @@ function annotationSignature(annotation: PdfAnnotation) {
       return {
         ...base,
         comment: annotation.comment,
+        crop: annotation.crop
+          ? [
+              annotation.crop.left,
+              annotation.crop.top,
+              annotation.crop.right,
+              annotation.crop.bottom,
+            ].map(signatureNumber)
+          : null,
         dataHash: stringHash(annotation.imageData),
         heightPx: annotation.heightPx,
         mimeType: annotation.mimeType,

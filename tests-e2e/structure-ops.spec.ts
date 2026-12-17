@@ -238,3 +238,76 @@ test("editing an annotation on a page an undo restored still downloads", async (
   expect(written.getPageCount()).toBe(fixture.pageCount + 1);
   expect(await page.locator(".tabbedapp-notice").count()).toBe(0);
 });
+
+test("the + between two thumbnails adds a page or a PDF there, and the + after the last adds at the end", async ({
+  page,
+}) => {
+  // The PDF picker falls back to a file input Playwright can answer when the File System Access picker is missing.
+  await page.addInitScript(() => {
+    delete (window as { showOpenFilePicker?: unknown }).showOpenFilePicker;
+  });
+  await openFixture(page);
+  await openPagesSidebar(page);
+  const { pageCount } = await fixtureShape();
+  const thumbnails = pageThumbnails(page);
+  await expect(thumbnails).toHaveCount(pageCount);
+
+  // Always in view, and its menu adds at the end.
+  const atEnd = page.getByRole("button", {
+    name: "Add page or PDF at the end",
+  });
+  await atEnd.click();
+  await menuItem(page, "Blank page").click();
+  await expect(thumbnails).toHaveCount(pageCount + 1, {
+    timeout: RELOAD_TIMEOUT_MS,
+  });
+
+  // Shown while the gap is pointed at.
+  const between = page.getByRole("button", {
+    name: "Add page or PDF between pages 1 and 2",
+  });
+  await expect(between).toHaveCSS("opacity", "0");
+  await between.hover();
+  await expect(between).toHaveCSS("opacity", "1");
+  await between.click();
+  await menuItem(page, "Lined page").click();
+  await expect(thumbnails).toHaveCount(pageCount + 2, {
+    timeout: RELOAD_TIMEOUT_MS,
+  });
+
+  const insertedPdf = await PDFDocument.create();
+  insertedPdf.addPage([200, 300]);
+  insertedPdf.addPage([200, 300]);
+  await between.hover();
+  await between.click();
+  const [chooser] = await Promise.all([
+    page.waitForEvent("filechooser"),
+    menuItem(page, "PDF here…").click(),
+  ]);
+  await chooser.setFiles({
+    name: "inserted.pdf",
+    mimeType: "application/pdf",
+    buffer: Buffer.from(await insertedPdf.save()),
+  });
+  await expect(thumbnails).toHaveCount(pageCount + 4, {
+    timeout: RELOAD_TIMEOUT_MS,
+  });
+
+  const [download] = await Promise.all([
+    page.waitForEvent("download"),
+    page.getByRole("button", { name: "Download a copy" }).click(),
+  ]);
+  const saved = await PDFDocument.load(await readFile(await download.path()));
+  const original = await PDFDocument.load(await readFile(fixturePath));
+  const sizeOf = (doc: PDFDocument, index: number) => {
+    const { width, height } = doc.getPage(index).getSize();
+    return [Math.round(width), Math.round(height)];
+  };
+  expect(saved.getPageCount()).toBe(pageCount + 4);
+  // The PDF went in straight after page 1, ahead of the lined page added there before it, and the blank page added at the end stayed last.
+  expect(sizeOf(saved, 0)).toEqual(sizeOf(original, 0));
+  expect(sizeOf(saved, 1)).toEqual([200, 300]);
+  expect(sizeOf(saved, 2)).toEqual([200, 300]);
+  expect(sizeOf(saved, 3)).not.toEqual([200, 300]);
+  expect(sizeOf(saved, pageCount + 3)).not.toEqual([200, 300]);
+});

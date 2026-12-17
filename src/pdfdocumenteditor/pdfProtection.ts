@@ -225,11 +225,14 @@ function loadForProtectionCheck(bytes: Uint8Array) {
   return PDFDocument.load(bytes, pdfProtectionLoadOptions);
 }
 
-export async function verifyEditedPdfProtectionClaims(bytes: Uint8Array) {
-  const rawPdfA = pdfLooksPdfAByRawMarkers(bytes);
-  const rawSigned = pdfLooksSignedOrCertified(bytes);
+// What saveEditedPdf checks its output with. The claims are looked for in the document that was just serialised, rather than in a fresh pdf-lib parse of its output: pdf-lib writes exactly the objects it holds, so the two answer the same, and the second parse took as long again as the first - about 40% of every save of a large handwritten file. The raw markers are still read from the output bytes themselves.
+export function verifyEditedPdfDocumentProtectionClaims(
+  pdfDoc: PDFDocument,
+  outputBytes: Uint8Array,
+) {
+  const rawPdfA = pdfLooksPdfAByRawMarkers(outputBytes);
+  const rawSigned = pdfLooksSignedOrCertified(outputBytes);
   try {
-    const pdfDoc = await PDFDocument.load(bytes, pdfProtectionLoadOptions);
     return {
       pdfa: rawPdfA || pdfDocumentLooksPdfA(pdfDoc),
       signed: rawSigned || pdfDocumentLooksSignedOrCertified(pdfDoc),

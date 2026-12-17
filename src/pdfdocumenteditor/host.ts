@@ -89,6 +89,8 @@ export type PdfDocumentEditorCapabilities = {
   pickImageFile?: PdfImageFilePicker;
   pickMergePdfFile?: PdfMergeFilePicker;
   printTarget?: PdfPrintTarget | null;
+  /** Prints each text highlight with a dark underline in its own colour, which a black-and-white printer keeps where it loses the pale fill. Only the printed bytes change. */
+  printHighlightUnderlines?: boolean;
 };
 
 /* The chrome adds opening a link; the core only reports that one was clicked, because where a reader is sent is the host's decision. */

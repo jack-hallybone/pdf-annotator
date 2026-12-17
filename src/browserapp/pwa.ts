@@ -3,6 +3,7 @@ import type { LocalPdfFileHandle } from "./localFileAccess";
 
 type PwaLaunchParams = {
   files: LocalPdfFileHandle[];
+  targetURL?: string;
 };
 
 type PwaLaunchQueue = {
@@ -123,53 +124,90 @@ function registerLaunchQueueConsumer() {
 
   launchQueueRegistered = true;
   // One callback per launch, whatever it carries: a launch is either one with every file or, on Windows, one per file, and both shapes just work since nothing here batches them together.
-  launchQueue.setConsumer(({ files }) => {
+  launchQueue.setConsumer(({ files, targetURL }) => {
     if (files.length > 0) {
       receiveFileLaunch(files);
     }
+    // A reference-manager handoff sent to a window already open (see registerFileHandoff).
+    receiveHandoffFromUrl(targetURL);
   });
 }
 
-// The reference manager beside this app, on the same origin, hands over a library PDF's file handle, so Save writes back to the library's file. It is a launch like any other.
+// The reference manager beside this app, on the same origin, hands over a library PDF's file handle, so Save writes back to the library's file. It opens this app's URL with ?open=<id> through a plain noopener link, which Chrome sends into the installed app (and, with launch_handler focus-existing, to a window already open, as the launch's targetURL); a window opened with window.open and an opener, as before, never went to the installed app and always became a browser tab. The handle itself then crosses on a BroadcastChannel: this window asks for the id, the reference manager, still open with the handle in memory, answers with it, and this window says it opened it. Nothing is written to a browser store on either side of the handoff, so the app still reaches none (tests/build/shipped-artefact.test.mjs).
+const HANDOFF_CHANNEL = "pdf-annotator-handoff";
+const HANDOFF_PARAM = "open";
+// The reference manager listens before it opens the link, so the first request normally lands; the repeats cover a channel that was not yet listening, and the limit matches how long it waits for "opened".
+const HANDOFF_REQUEST_INTERVAL_MS = 1_000;
+const HANDOFF_TIMEOUT_MS = 15_000;
+const requestedHandoffs = new Set<string>();
+
 function registerFileHandoff() {
   if (handoffRegistered) {
     return;
   }
 
   handoffRegistered = true;
-  const received = new Set<string>();
-  window.addEventListener("message", (event) => {
+  receiveHandoffFromUrl(location.href);
+}
+
+function receiveHandoffFromUrl(url: string | undefined) {
+  if (!url) {
+    return;
+  }
+  let target: URL;
+  try {
+    target = new URL(url, location.href);
+  } catch {
+    return;
+  }
+  const id = target.searchParams.get(HANDOFF_PARAM);
+  if (target.origin !== location.origin || !id) {
+    return;
+  }
+
+  // Off the address now, so a reload or a bookmark does not ask for the same id again.
+  const current = new URL(location.href);
+  if (current.searchParams.has(HANDOFF_PARAM)) {
+    current.searchParams.delete(HANDOFF_PARAM);
+    history.replaceState(history.state, "", current);
+  }
+
+  requestHandoff(id);
+}
+
+function requestHandoff(id: string) {
+  // Startup and the launch's targetURL can both name the same id.
+  if (requestedHandoffs.has(id) || typeof BroadcastChannel === "undefined") {
+    return;
+  }
+  requestedHandoffs.add(id);
+
+  const channel = new BroadcastChannel(HANDOFF_CHANNEL);
+  const ask = () => channel.postMessage({ type: "request", id });
+  const repeat = window.setInterval(ask, HANDOFF_REQUEST_INTERVAL_MS);
+  const finish = () => {
+    window.clearInterval(repeat);
+    window.clearTimeout(timeout);
+    channel.close();
+  };
+  const timeout = window.setTimeout(finish, HANDOFF_TIMEOUT_MS);
+
+  channel.onmessage = (event: MessageEvent) => {
     const data = event.data as {
       type?: unknown;
       id?: unknown;
       handle?: unknown;
     } | null;
-    if (
-      event.origin !== location.origin ||
-      data?.type !== "pdf-annotator-open" ||
-      typeof data.id !== "string"
-    ) {
+    if (data?.type !== "handle" || data.id !== id || !data.handle) {
       return;
     }
-
-    // Answered every time: the sender sends again whenever this window says it is ready.
-    (event.source as Window | null)?.postMessage(
-      { type: "pdf-annotator-opened", id: data.id },
-      location.origin,
-    );
-    if (received.has(data.id)) {
-      return;
-    }
-
-    received.add(data.id);
+    // The first answer only: the channel closes with it.
+    channel.postMessage({ type: "opened", id });
+    finish();
     // Checked when read, as every launch's handles are.
     receiveFileLaunch([data.handle as LocalPdfFileHandle]);
-  });
-  // A window the reference manager has just opened has its file sent now.
-  (window.opener as Window | null)?.postMessage(
-    { type: "pdf-annotator-ready" },
-    location.origin,
-  );
+  };
+  ask();
 }
 
 function receiveFileLaunch(files: LocalPdfFileHandle[]) {

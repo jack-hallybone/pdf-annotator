@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { fireEvent, render } from "@testing-library/react";
+import { render } from "@testing-library/react";
 import { DocumentPaneErrorBoundary } from "../src/tabbedapp/DocumentPaneErrorBoundary";
 
 function Thrower(): never {
@@ -11,10 +11,7 @@ function Thrower(): never {
 
 test("a render error in the document pane is caught, not left to take the whole shell down with it", () => {
   const { container } = render(
-    <DocumentPaneErrorBoundary
-      onCloseDocument={() => {}}
-      onViewCrash={() => {}}
-    >
+    <DocumentPaneErrorBoundary onViewCrash={() => {}}>
       <Thrower />
     </DocumentPaneErrorBoundary>,
   );
@@ -26,40 +23,20 @@ test("a render error in the document pane is caught, not left to take the whole 
   assert.match(container.textContent ?? "", /failed to load/);
 });
 
-test("Close this tab, in the fallback, hands the closure back to the caller", () => {
-  let closed = 0;
-  const { getByRole } = render(
-    <DocumentPaneErrorBoundary
-      onCloseDocument={() => (closed += 1)}
-      onViewCrash={() => {}}
-    >
+test("the fallback is only a message, with no controls of its own: the tab closes from its own close button", () => {
+  const { container } = render(
+    <DocumentPaneErrorBoundary onViewCrash={() => {}}>
       <Thrower />
     </DocumentPaneErrorBoundary>,
   );
 
-  fireEvent.click(getByRole("button", { name: "Close this tab" }));
-  assert.equal(closed, 1);
-});
-
-test("a Reload page control is offered alongside it", () => {
-  const { getByRole } = render(
-    <DocumentPaneErrorBoundary
-      onCloseDocument={() => {}}
-      onViewCrash={() => {}}
-    >
-      <Thrower />
-    </DocumentPaneErrorBoundary>,
-  );
-
-  assert.ok(getByRole("button", { name: "Reload page" }));
+  assert.equal(container.querySelectorAll("button").length, 0);
+  assert.equal(container.textContent, "This document failed to load.");
 });
 
 test("a child that does not throw renders normally, with no fallback in sight", () => {
   const { container, getByText } = render(
-    <DocumentPaneErrorBoundary
-      onCloseDocument={() => {}}
-      onViewCrash={() => {}}
-    >
+    <DocumentPaneErrorBoundary onViewCrash={() => {}}>
       <p>All is well.</p>
     </DocumentPaneErrorBoundary>,
   );
@@ -72,10 +49,7 @@ test("a child that does not throw renders normally, with no fallback in sight", 
 test("a crash is reported to the caller, once", () => {
   let crashes = 0;
   render(
-    <DocumentPaneErrorBoundary
-      onCloseDocument={() => {}}
-      onViewCrash={() => (crashes += 1)}
-    >
+    <DocumentPaneErrorBoundary onViewCrash={() => (crashes += 1)}>
       <Thrower />
     </DocumentPaneErrorBoundary>,
   );

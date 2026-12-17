@@ -2,6 +2,8 @@ import { useEffect, useRef, useState } from "react";
 import type { ReactNode, RefObject } from "react";
 import {
   ArrowLeft,
+  Check,
+  ChevronDown,
   ClipboardPaste,
   Eye,
   EyeOff,
@@ -120,12 +122,12 @@ export function FloatingToolDock({
             >
               {fill ? (
                 tool === "stickyNote" ? (
-                  <StickyNoteFillIcon fill={fill} size={19} stroke={accent} />
+                  <StickyNoteFillIcon fill={fill} size={20} stroke={accent} />
                 ) : (
-                  <HighlighterFillIcon fill={fill} size={19} stroke={accent} />
+                  <HighlighterFillIcon fill={fill} size={20} stroke={accent} />
                 )
               ) : (
-                <Icon color={accent} size={19} strokeWidth={2} />
+                <Icon color={accent} size={20} strokeWidth={2} />
               )}
               <ToolIndicator
                 preset={buttonPreset}
@@ -163,7 +165,7 @@ export function FloatingToolDock({
             {!disabled && opensMenu && settingsToolKey === key ? (
               <div className={`${MENU_CLASS} image-tool-menu`} role="menu">
                 <button onClick={onPickImageFile} role="menuitem" type="button">
-                  <Upload size={15} />
+                  <Upload size={16} />
                   <span>From file...</span>
                 </button>
                 <button
@@ -171,7 +173,7 @@ export function FloatingToolDock({
                   role="menuitem"
                   type="button"
                 >
-                  <ClipboardPaste size={15} />
+                  <ClipboardPaste size={16} />
                   <span>Paste from clipboard</span>
                 </button>
               </div>
@@ -432,22 +434,22 @@ export function FloatingZoomControls({
           </label>
           <span className="menu-separator" role="separator" />
           <button onClick={() => applyZoomPreset(onFitWidth)} type="button">
-            <MoveHorizontal size={15} />
+            <MoveHorizontal size={16} />
             <span>Fit width</span>
           </button>
           <button onClick={() => applyZoomPreset(onFitHeight)} type="button">
-            <MoveVertical size={15} />
+            <MoveVertical size={16} />
             <span>Fit height</span>
           </button>
           <button
             onClick={() => applyZoomPreset(() => onSetZoom(1))}
             type="button"
           >
-            <Percent size={15} />
+            <Percent size={16} />
             <span>100%</span>
           </button>
           <button onClick={() => applyZoomPreset(onDefaultZoom)} type="button">
-            <RotateCcw size={15} />
+            <RotateCcw size={16} />
             <span>Default</span>
           </button>
         </div>
@@ -468,8 +470,10 @@ type FloatingDocumentControlsProps = {
   // Ctrl+F's find bar, for a reader with a pen or a finger and no keyboard.
   onFind?: () => void;
   onPrint?: () => void;
+  onPrintHighlightUnderlinesChange?: (underline: boolean) => void;
   onSave?: () => void;
   onSaveAs?: () => void;
+  printHighlightUnderlines?: boolean;
   saveLabel: string;
   showCloseButton?: boolean;
   onToggleAnnotations: () => void;
@@ -482,17 +486,30 @@ export function FloatingDocumentControls({
   onDownload,
   onFind,
   onPrint,
+  onPrintHighlightUnderlinesChange,
   onSave,
   onSaveAs,
+  printHighlightUnderlines = false,
   saveLabel,
   showCloseButton = true,
   onToggleAnnotations,
   showAnnotations,
 }: FloatingDocumentControlsProps) {
+  const frameRef = useRef<HTMLDivElement>(null);
+  const [printOptionsOpen, setPrintOptionsOpen] = useState(false);
+  const printOptionsShown =
+    printOptionsOpen &&
+    !busy &&
+    Boolean(onPrint && onPrintHighlightUnderlinesChange);
+  useCloseOnOutsidePointer(frameRef, printOptionsShown, () =>
+    setPrintOptionsOpen(false),
+  );
+
   return (
     <div
       aria-label="Document actions"
       className={`${FLOATING_FRAME_CLASS} document-controls row nowrap xs`}
+      ref={frameRef}
       role="toolbar"
     >
       {onFind ? (
@@ -534,6 +551,72 @@ export function FloatingDocumentControls({
         <IconButton disabled={busy} label="Print" onClick={onPrint}>
           <Printer size={16} />
         </IconButton>
+      ) : null}
+      {/* Print stays one press; its one option sits beside it rather than in a dialog every print would have to pass through. */}
+      {onPrint && onPrintHighlightUnderlinesChange ? (
+        <button
+          aria-expanded={printOptionsShown}
+          aria-label="Print options"
+          className={`${ICON_BUTTON_CLASS} print-options-button`}
+          disabled={busy}
+          onClick={() => setPrintOptionsOpen((open) => !open)}
+          title="Print options"
+          type="button"
+        >
+          <ChevronDown size={14} />
+        </button>
+      ) : null}
+      {printOptionsShown && onPrint && onPrintHighlightUnderlinesChange ? (
+        <div
+          aria-label="Print options"
+          className={`${MENU_CLASS} print-options-popover`}
+          onKeyDown={(event) => {
+            if (event.key === "Escape") {
+              setPrintOptionsOpen(false);
+            }
+          }}
+          role="group"
+        >
+          {/* The whole row is the switch, so its target is the row and not a 13 px box. */}
+          <button
+            aria-checked={printHighlightUnderlines}
+            className="print-option"
+            onClick={() =>
+              onPrintHighlightUnderlinesChange(!printHighlightUnderlines)
+            }
+            role="checkbox"
+            type="button"
+          >
+            <span aria-hidden="true" className="print-option-box">
+              {printHighlightUnderlines ? <Check size={12} /> : null}
+            </span>
+            <span className="print-option-text">
+              <span>Underline highlights</span>
+              <span className="print-option-hint">
+                So they still show in black and white
+              </span>
+            </span>
+            <span
+              aria-hidden="true"
+              className={`print-option-sample${
+                printHighlightUnderlines ? " underlined" : ""
+              }`}
+            >
+              Abc
+            </span>
+          </button>
+          <span className="menu-separator" role="separator" />
+          <button
+            onClick={() => {
+              setPrintOptionsOpen(false);
+              onPrint();
+            }}
+            type="button"
+          >
+            <Printer size={16} />
+            <span>Print</span>
+          </button>
+        </div>
       ) : null}
       {showCloseButton ? (
         <IconButton disabled={busy} label="Close" onClick={onClosePdf}>
@@ -666,7 +749,8 @@ function useCloseOnOutsidePointer(
       return;
     }
 
-    function handlePointerDown(event: PointerEvent) {
+    // A wheel turn outside, a scroll or a zoom, closes it as a press does.
+    function handlePointerDown(event: Event) {
       const target = event.target as Node | null;
       if (!target || !ref.current?.contains(target)) {
         onClose();
@@ -674,7 +758,13 @@ function useCloseOnOutsidePointer(
     }
 
     window.addEventListener("pointerdown", handlePointerDown, true);
-    return () =>
+    window.addEventListener("wheel", handlePointerDown, {
+      capture: true,
+      passive: true,
+    });
+    return () => {
       window.removeEventListener("pointerdown", handlePointerDown, true);
+      window.removeEventListener("wheel", handlePointerDown, true);
+    };
   }, [enabled, onClose, ref]);
 }

@@ -122,8 +122,8 @@ test("an evicted annotation entry releases the note only it still held", async (
 });
 
 test("a stack past its image budget releases the images it evicted", async () => {
-  // Eight entries is well inside MAX_HISTORY_ENTRIES and none is a document entry, so every bound this stack had reported it empty while it held 96 MiB.
-  const stampBytes = 12 * 1024 * 1024;
+  // Eight entries is well inside MAX_HISTORY_ENTRIES and none is a document entry, so every bound this stack had reported it empty while it held a third more image than its budget.
+  const stampBytes = Math.ceil(MAX_IMAGE_HISTORY_TOTAL_BYTES / 6);
   const pushes = 8;
   let stack: HistoryEntry[] = [];
   const watched: WeakRef<object>[] = [];

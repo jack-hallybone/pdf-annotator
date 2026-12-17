@@ -37,6 +37,7 @@ import {
   Layers,
   PanelsLeftBottom,
   Pencil,
+  Ruler,
   Plus,
   Printer,
   Save,
@@ -62,10 +63,58 @@ import {
 } from "./useTabbedAppNotices";
 import { useFocusTrap } from "./useFocusTrap";
 import { DocumentPaneErrorBoundary } from "./DocumentPaneErrorBoundary";
+import { PageSizeDialog } from "./components/PageSizeDialog";
+import { pageSizeToPoints, type PageSizeMm } from "../pageSizes";
 import { composeTabbedAppSession } from "./tabbedAppSession";
 
+// The document view is its own chunk, fetched the first time a document opens. That fetch can fail: an OS launch that hands the app several files at once reaches a window still fetching it, and Chrome stops the window's loads in flight as it hands each file over. One failed fetch used to break every tab opened after it until a reload, because the browser remembers a module that failed and answers each later import of that address with the same failure. So the chunk is fetched as soon as the shell is idle, before any document needs it, and a failed fetch is tried again at the address with a query added, which the browser treats as a new module.
+const DOCUMENT_VIEW_RETRY_DELAYS_MS = [250, 1_000, 3_000];
+type DocumentViewModule = typeof import("./TabbedAppDocument");
+let documentViewModule: Promise<DocumentViewModule> | null = null;
+
+// The browser names the address that failed in its error message, for example "Failed to fetch dynamically imported module: https://…/TabbedAppDocument-abc123.js".
+function failedModuleUrl(error: unknown) {
+  const match = /(https?:\/\/\S+?\.(?:js|mjs|ts|tsx))(?:\?\S*)?$/u.exec(
+    error instanceof Error ? error.message : String(error),
+  );
+  if (!match) {
+    return null;
+  }
+  // Only ever one of this app's own chunks: the import must not hang on what an error message happens to say.
+  try {
+    return new URL(match[1]).origin === location.origin ? match[1] : null;
+  } catch {
+    return null;
+  }
+}
+
+function loadDocumentView() {
+  documentViewModule ??= (async () => {
+    let retryUrl: string | null = null;
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        return retryUrl
+          ? ((await import(
+              /* @vite-ignore */ `${retryUrl}?retry=${attempt}`
+            )) as DocumentViewModule)
+          : await import("./TabbedAppDocument");
+      } catch (error) {
+        const delay = DOCUMENT_VIEW_RETRY_DELAYS_MS[attempt];
+        retryUrl = failedModuleUrl(error) ?? retryUrl;
+        if (delay === undefined || !retryUrl) {
+          // The next document to open starts over rather than inheriting this failure.
+          documentViewModule = null;
+          throw error;
+        }
+        await new Promise((resolve) => setTimeout(resolve, delay));
+      }
+    }
+  })();
+  return documentViewModule;
+}
+
 const TabbedAppDocument = lazy(async () => ({
-  default: (await import("./TabbedAppDocument")).TabbedAppDocument,
+  default: (await loadDocumentView()).TabbedAppDocument,
 }));
 import type {
   TabbedAppDocumentHandle,
@@ -79,6 +128,7 @@ import type {
   SplitAxis,
 } from "../pdfdocumenteditor";
 import type {
+  DocumentBusyOperation,
   PdfAnnotation,
   PdfDocumentEditorSourceInput,
   PdfDocumentEditorSource,
@@ -178,7 +228,10 @@ type RenameDialogState = {
 export type TabbedAppDocumentOptions = PdfDocumentEditorHostCapabilities &
   Pick<
     TabbedAppDocumentProps,
-    "allowEditing" | "allowImageAnnotations" | "confirmDiscardChanges"
+    | "allowEditing"
+    | "allowImageAnnotations"
+    | "confirmDiscardChanges"
+    | "onPrintHighlightUnderlinesChange"
   >;
 
 export type TabbedAppOpenDocumentRequest =
@@ -261,11 +314,15 @@ export const TabbedAppShell = forwardRef<
   // The primary panel's share of the split; the secondary panel takes the rest, so one number describes both.
   const [splitRatio, setSplitRatio] = useState(0.5);
   const [newTabMenuOpen, setNewTabMenuOpen] = useState(false);
+  const [newPageSizeDialogOpen, setNewPageSizeDialogOpen] = useState(false);
   const [newTabMenuPosition, setNewTabMenuPosition] = useState<MenuPosition>({
     x: 0,
     y: 0,
   });
   const [tabListMenuOpen, setTabListMenuOpen] = useState(false);
+  // On by default: a pale highlight is lost on the black-and-white printers most people print to, and on a colour one the underline is in the highlight's own colour. One choice for every tab, kept for this visit only, as the app stores nothing.
+  const [printHighlightUnderlines, setPrintHighlightUnderlines] =
+    useState(true);
   const [tabListMenuPosition, setTabListMenuPosition] = useState<MenuPosition>({
     x: 0,
     y: 0,
@@ -519,6 +576,24 @@ export const TabbedAppShell = forwardRef<
     showNotice,
   }));
 
+  // See loadDocumentView: fetched while nothing else is happening, so a launch that arrives later finds it already loaded. Not while an app update waits: this window may be about to hand over to it (applyWaitingUpdate in src/browserapp/pwa.ts), and a fetch through the outgoing service worker at that moment can stall the handover.
+  useEffect(() => {
+    const warm = () =>
+      void (async () => {
+        const registration = await navigator.serviceWorker
+          ?.getRegistration()
+          .catch(() => undefined);
+        if (registration?.waiting || registration?.installing) return;
+        await loadDocumentView();
+      })().catch(() => undefined);
+    if (window.requestIdleCallback) {
+      const handle = window.requestIdleCallback(warm, { timeout: 2_000 });
+      return () => window.cancelIdleCallback(handle);
+    }
+    const timeout = window.setTimeout(warm, 1_000);
+    return () => window.clearTimeout(timeout);
+  }, []);
+
   useEffect(() => {
     if (shellLocked || pendingHostDocumentsRef.current.length === 0) {
       return;
@@ -628,11 +703,14 @@ export const TabbedAppShell = forwardRef<
     splitViewRef,
   ]);
 
+  // The active file's name, not the product's: the installed app's title bar already shows the app's name beside the page title, so a title that was the app's name too read twice.
+  const activeDocumentTitle = documents.find(
+    (document) => document.id === activeDocumentId,
+  )?.title;
   useEffect(() => {
-    document.title = documents.some((document) => document.hasUnsavedChanges)
-      ? `*${PRODUCT_NAME}`
-      : PRODUCT_NAME;
-  }, [documents]);
+    const unsaved = documents.some((document) => document.hasUnsavedChanges);
+    document.title = `${unsaved ? "*" : ""}${activeDocumentTitle || PRODUCT_NAME}`;
+  }, [activeDocumentTitle, documents]);
 
   useEffect(() => {
     if (
@@ -746,18 +824,6 @@ export const TabbedAppShell = forwardRef<
   );
 
   // A crashed view never hands its session back, so its tab's parked one is older than what the reader last saw - and than the file itself, if they saved since. The session object is marked rather than the tab, so the next capture, once that tab mounts again, clears it.
-  const markDocumentViewCrashed = useCallback(
-    (documentId: string) => {
-      const session = documentsRef.current.find(
-        (document) => document.id === documentId,
-      )?.session;
-      if (session) {
-        crashedSessionsRef.current.add(session);
-      }
-    },
-    [documentsRef],
-  );
-
   const registerDocumentRef = useCallback(
     (documentId: string): RefCallback<TabbedAppDocumentHandle> =>
       (handle) => {
@@ -795,14 +861,15 @@ export const TabbedAppShell = forwardRef<
   );
 
   const handleDocumentBusyChange = useCallback(
-    (documentId: string, busy: boolean) => {
+    (documentId: string, busy: boolean, operation?: DocumentBusyOperation) => {
       const pendingTimeout = busyTimeoutsRef.current.get(documentId);
       if (pendingTimeout !== undefined) {
         window.clearTimeout(pendingTimeout);
         busyTimeoutsRef.current.delete(documentId);
       }
 
-      if (busy) {
+      // Not for a save: it always settles (see DocumentBusyOperation), and unlocking mid-write is exactly what must not happen.
+      if (busy && operation !== "save") {
         busyTimeoutsRef.current.set(
           documentId,
           window.setTimeout(
@@ -828,6 +895,20 @@ export const TabbedAppShell = forwardRef<
       });
     },
     [forceClearBusyDocument],
+  );
+
+  const markDocumentViewCrashed = useCallback(
+    (documentId: string) => {
+      const session = documentsRef.current.find(
+        (document) => document.id === documentId,
+      )?.session;
+      if (session) {
+        crashedSessionsRef.current.add(session);
+      }
+      // A view that went down never reports its load finished, and the shell, waiting on it, held every file opened after it in its queue until the busy watchdog gave up 30 seconds later: opening several files at once showed one broken tab and nothing else.
+      handleDocumentBusyChange(documentId, false);
+    },
+    [documentsRef, handleDocumentBusyChange],
   );
 
   // Unmounting the whole shell (a host tearing it down) leaves nothing for a pending timeout to unlock; only cancelling it avoids a setState on a component that no longer exists.
@@ -1798,6 +1879,34 @@ export const TabbedAppShell = forwardRef<
     }
   }
 
+  function openNewPageSizeDialog() {
+    if (shellLockedRef.current) {
+      return;
+    }
+
+    closeNewTabMenu();
+    setNewPageSizeDialogOpen(true);
+  }
+
+  async function createBlankDocumentOfSize(size: PageSizeMm) {
+    setNewPageSizeDialogOpen(false);
+    if (shellLockedRef.current) {
+      return;
+    }
+
+    try {
+      const { createBlankPdf } = await import("../pdfTemplates");
+      const { bytes } = await createBlankPdf(pageSizeToPoints(size));
+      openGeneratedDocument({
+        bytes,
+        markDirty: true,
+        name: "Untitled.pdf",
+      });
+    } catch {
+      showNotice("Could not create a new document.", { tone: "danger" });
+    }
+  }
+
   async function createCornellNoteForDocument(documentId: string) {
     if (shellLockedRef.current) {
       return;
@@ -2149,7 +2258,12 @@ export const TabbedAppShell = forwardRef<
         splitDirection={panelSplitDirection}
         splitRatio={panelSplitRatio}
         onSplitRatioChange={panelOnSplitRatioChange}
-        documentOptions={{ ...documentOptions, ...capabilities }}
+        documentOptions={{
+          ...documentOptions,
+          ...capabilities,
+          onPrintHighlightUnderlinesChange: setPrintHighlightUnderlines,
+          printHighlightUnderlines,
+        }}
       />
     );
   }
@@ -2194,7 +2308,7 @@ export const TabbedAppShell = forwardRef<
         title="Close split view"
         type="button"
       >
-        <X size={17} />
+        <X size={16} />
       </button>
     );
   }
@@ -2272,7 +2386,7 @@ export const TabbedAppShell = forwardRef<
               title="Home"
               type="button"
             >
-              <Home size={18} />
+              <Home size={20} />
             </button>
             <nav
               aria-label="Open PDFs"
@@ -2431,7 +2545,7 @@ export const TabbedAppShell = forwardRef<
                 title="New tab"
                 type="button"
               >
-                <Plus size={17} />
+                <Plus size={16} />
               </button>
               {newTabMenuOpen ? (
                 <div
@@ -2449,7 +2563,7 @@ export const TabbedAppShell = forwardRef<
                     role="menuitem"
                     type="button"
                   >
-                    <FolderOpen size={15} />
+                    <FolderOpen size={16} />
                     <span>Open PDFs</span>
                   </button>
                   {TEMPLATE_ACTIONS.map(({ kind, label, renderIcon }) => (
@@ -2464,6 +2578,15 @@ export const TabbedAppShell = forwardRef<
                       <span>{label}</span>
                     </button>
                   ))}
+                  <button
+                    disabled={shellLocked}
+                    onClick={openNewPageSizeDialog}
+                    role="menuitem"
+                    type="button"
+                  >
+                    <Ruler size={15} />
+                    <span>New Blank Page, Choose Size…</span>
+                  </button>
                   {newTabMenuActions.length > 0 ? (
                     <span className="menu-separator" role="separator" />
                   ) : null}
@@ -2499,7 +2622,7 @@ export const TabbedAppShell = forwardRef<
               title="Save all (Ctrl+Shift+S)"
               type="button"
             >
-              <SaveAll size={17} />
+              <SaveAll size={16} />
             </button>
           </header>
         </div>
@@ -2572,7 +2695,7 @@ export const TabbedAppShell = forwardRef<
             role="menuitem"
             type="button"
           >
-            <Copy size={15} />
+            <Copy size={16} />
             <span>Copy filename</span>
           </button>
           <button
@@ -2581,7 +2704,7 @@ export const TabbedAppShell = forwardRef<
             role="menuitem"
             type="button"
           >
-            <Pencil size={15} />
+            <Pencil size={16} />
             <span>Rename file...</span>
           </button>
           <button
@@ -2592,7 +2715,7 @@ export const TabbedAppShell = forwardRef<
             role="menuitem"
             type="button"
           >
-            <PanelsLeftBottom size={15} />
+            <PanelsLeftBottom size={16} />
             <span>Create A4 Cornell note for file</span>
           </button>
           <span className="menu-separator" role="separator" />
@@ -2605,7 +2728,7 @@ export const TabbedAppShell = forwardRef<
               role="menuitem"
               type="button"
             >
-              <Save size={15} />
+              <Save size={16} />
               <span>Save</span>
             </button>
           ) : null}
@@ -2618,7 +2741,7 @@ export const TabbedAppShell = forwardRef<
               role="menuitem"
               type="button"
             >
-              <SavePlus size={15} />
+              <SavePlus size={16} />
               <span>Save As...</span>
             </button>
           ) : null}
@@ -2634,7 +2757,7 @@ export const TabbedAppShell = forwardRef<
               role="menuitem"
               type="button"
             >
-              <Download size={15} />
+              <Download size={16} />
               <span>Download a copy</span>
             </button>
           ) : null}
@@ -2647,7 +2770,7 @@ export const TabbedAppShell = forwardRef<
               role="menuitem"
               type="button"
             >
-              <Printer size={15} />
+              <Printer size={16} />
               <span>Print</span>
             </button>
           ) : null}
@@ -2658,7 +2781,7 @@ export const TabbedAppShell = forwardRef<
             role="menuitem"
             type="button"
           >
-            <Columns2 size={15} />
+            <Columns2 size={16} />
             <span>Split Right</span>
           </button>
           <button
@@ -2667,7 +2790,7 @@ export const TabbedAppShell = forwardRef<
             role="menuitem"
             type="button"
           >
-            <Rows2 size={15} />
+            <Rows2 size={16} />
             <span>Split Down</span>
           </button>
           <span className="menu-separator" role="separator" />
@@ -2677,7 +2800,7 @@ export const TabbedAppShell = forwardRef<
             role="menuitem"
             type="button"
           >
-            <X size={15} />
+            <X size={16} />
             <span>Close tab</span>
           </button>
           <button
@@ -2686,7 +2809,7 @@ export const TabbedAppShell = forwardRef<
             role="menuitem"
             type="button"
           >
-            <Layers size={15} />
+            <Layers size={16} />
             <span>Close other tabs</span>
           </button>
           <button
@@ -2697,7 +2820,7 @@ export const TabbedAppShell = forwardRef<
             role="menuitem"
             type="button"
           >
-            <ChevronsRight size={15} />
+            <ChevronsRight size={16} />
             <span>Close tabs to the right</span>
           </button>
           <button
@@ -2706,7 +2829,7 @@ export const TabbedAppShell = forwardRef<
             role="menuitem"
             type="button"
           >
-            <Layers size={15} />
+            <Layers size={16} />
             <span>Close all tabs</span>
           </button>
         </div>
@@ -2805,6 +2928,17 @@ export const TabbedAppShell = forwardRef<
         </div>
       ) : null}
 
+      {newPageSizeDialogOpen ? (
+        <PageSizeDialog
+          backdropClassName="z-modal tabbedapp-modal-backdrop"
+          confirmLabel="Create"
+          initialSize={{ widthMm: 210, heightMm: 297 }}
+          onCancel={() => setNewPageSizeDialogOpen(false)}
+          onConfirm={(size) => void createBlankDocumentOfSize(size)}
+          title="New blank page"
+        />
+      ) : null}
+
       {showDropPanel ? (
         <div className="backdrop z-top tabbedapp-modal-backdrop tabbedapp-drop-backdrop">
           <div
@@ -2812,7 +2946,7 @@ export const TabbedAppShell = forwardRef<
             className="panel floating tabbedapp-modal-surface tabbedapp-drop-card row nowrap md"
             role="status"
           >
-            <FolderOpen size={22} />
+            <FolderOpen size={20} />
             <span>Drop PDFs to open</span>
           </div>
         </div>
@@ -2991,7 +3125,11 @@ function DocumentTabContent({
   documentOptions,
 }: {
   document: TabbedAppOpenDocument;
-  onBusyChange: (documentId: string, busy: boolean) => void;
+  onBusyChange: (
+    documentId: string,
+    busy: boolean,
+    operation?: DocumentBusyOperation,
+  ) => void;
   onCloseDocument: (
     documentId: string,
     options?: { skipConfirm?: boolean },
@@ -3019,7 +3157,8 @@ function DocumentTabContent({
     [document.id, onTitleChange],
   );
   const handleBusyChange = useCallback(
-    (busy: boolean) => onBusyChange(document.id, busy),
+    (busy: boolean, operation?: DocumentBusyOperation) =>
+      onBusyChange(document.id, busy, operation),
     [document.id, onBusyChange],
   );
   const handleSaveTargetChange = useCallback(
@@ -3031,20 +3170,13 @@ function DocumentTabContent({
     [document.id, onCloseDocument],
   );
   // Not handleClose: the editor calls that only once it has confirmed discarding, and a crashed view confirms nothing.
-  const handleCrashedViewClose = useCallback(
-    () => void onCloseDocument(document.id),
-    [document.id, onCloseDocument],
-  );
   const handleViewCrash = useCallback(
     () => onViewCrash(document.id),
     [document.id, onViewCrash],
   );
 
   return (
-    <DocumentPaneErrorBoundary
-      onCloseDocument={handleCrashedViewClose}
-      onViewCrash={handleViewCrash}
-    >
+    <DocumentPaneErrorBoundary onViewCrash={handleViewCrash}>
       <Suspense
         fallback={
           <div className="tabbedapp-document-pane tabbedapp-document-pane-loading">
@@ -3067,6 +3199,10 @@ function DocumentTabContent({
           onOpenExternalLink={documentOptions.onOpenExternalLink}
           pickImageFile={documentOptions.pickImageFile}
           pickMergePdfFile={documentOptions.pickMergePdfFile}
+          onPrintHighlightUnderlinesChange={
+            documentOptions.onPrintHighlightUnderlinesChange
+          }
+          printHighlightUnderlines={documentOptions.printHighlightUnderlines}
           printTarget={documentOptions.printTarget}
           ref={onRegisterDocumentRef(document.id)}
           secondView={secondView}
@@ -3214,7 +3350,7 @@ function useDismissOnOutsidePress(
       return;
     }
 
-    function handlePointerDown(event: PointerEvent) {
+    function handlePointerDown(event: Event) {
       const target = event.target;
       if (target instanceof Element && target.closest(insideSelector)) {
         return;
@@ -3233,11 +3369,17 @@ function useDismissOnOutsidePress(
       dismissRef.current();
     }
 
+    // A wheel turn outside scrolls or zooms what the menu was opened over.
     window.addEventListener("pointerdown", handlePointerDown, true);
+    window.addEventListener("wheel", handlePointerDown, {
+      capture: true,
+      passive: true,
+    });
     window.addEventListener("keydown", handleKeyDown);
     window.addEventListener("resize", handleResize);
     return () => {
       window.removeEventListener("pointerdown", handlePointerDown, true);
+      window.removeEventListener("wheel", handlePointerDown, true);
       window.removeEventListener("keydown", handleKeyDown);
       window.removeEventListener("resize", handleResize);
     };

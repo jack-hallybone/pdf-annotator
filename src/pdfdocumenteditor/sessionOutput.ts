@@ -17,8 +17,8 @@ import {
   assertAnnotationsTextIsSupported,
   remapAnnotationSources,
   remapRemovedAnnotationSources,
-  writeAnnotatedPdf,
 } from "./pdfWriter";
+import { writeAnnotatedPdfOffThread } from "./pdfWriterClient";
 import type { WrittenAnnotationSources } from "./pdfWriter";
 
 type DocumentEditorSessionOutput = {
@@ -63,7 +63,7 @@ export async function documentEditorSessionOutput(
     return { bytes: session.pdfBytes, sources: null };
   }
 
-  return writeAnnotatedPdf(session.pdfBytes, annotationsToWrite, {
+  return writeAnnotatedPdfOffThread(session.pdfBytes, annotationsToWrite, {
     replaceAnnotationSourceIds,
     replacePageIndexes: annotationReplacementPageIndexes(
       new Set(session.managedAnnotationPageIndexes),

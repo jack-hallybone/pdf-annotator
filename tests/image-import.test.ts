@@ -61,11 +61,13 @@ function encoderAt(bytesPerPixel: number) {
 }
 
 test("an image that encodes past the byte cap is re-encoded smaller until it fits", async () => {
-  // 1800x1333 of four-channel noise measures 12.25 MiB through the real encoder; this is that shape.
-  const { encode, sizes } = encoderAt((12.25 * 1024 * 1024) / (1800 * 1333));
+  // A 16-megapixel PNG of noise, past the cap at full size: base64 of four channels with nothing to compress.
+  const { encode, sizes } = encoderAt(
+    (MAX_IMAGE_STAMP_BYTES * 1.4) / (4899 * 3266),
+  );
 
   const encoded = await encodedWithinByteBudget(
-    { height: 1333, width: 1800 },
+    { height: 3266, width: 4899 },
     encode,
   );
 
@@ -78,7 +80,7 @@ test("an image that encodes past the byte cap is re-encoded smaller until it fit
     "the first encode already fitted, so nothing about the cap was tested",
   );
   assert.ok(
-    encoded.width < 1800 && encoded.height < 1333,
+    encoded.width < 4899 && encoded.height < 3266,
     "the stamp fitted the cap without being made smaller",
   );
 });

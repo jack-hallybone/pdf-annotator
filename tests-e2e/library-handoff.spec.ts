@@ -1,50 +1,61 @@
 import { expect, test, type Page } from "@playwright/test";
 import { PDFDocument } from "pdf-lib";
 
-// The reference manager, on the same origin, hands a library PDF's file handle to the annotator's window. Here a page of this origin does what it does: writes a real file into the origin's private file system, opens the annotator's window, and sends the handle once the annotator says it is ready.
+// The reference manager, on the same origin, hands a library PDF's file handle to the annotator. Here a page of this origin does what it does: writes a real file into the origin's private file system, listens on the handoff channel, and opens the annotator at ?open=<id>; when the annotator asks for that id it answers with the handle, and waits to hear it was opened.
 
 const TAB = ".tabbedapp-document-tab";
 const NAME = "library-paper.pdf";
 
-test("a PDF the reference manager hands over opens, and Save writes back to its file", async ({
-  page,
-  context,
-}) => {
-  await page.goto("/");
-  const bytes = Array.from(await pdfBytes());
-  const opened = context.waitForEvent("page");
-  const answered = page.evaluate(
-    async ({ bytes, name }) => {
+// Resolves with how many times the annotator asked, once it says it opened the file.
+function serveHandoff(page: Page, bytes: number[], id: string) {
+  return page.evaluate(
+    async ({ bytes, name, id }) => {
       const root = await navigator.storage.getDirectory();
       const handle = await root.getFileHandle(name, { create: true });
       const writable = await handle.createWritable();
       await writable.write(new Uint8Array(bytes));
       await writable.close();
 
-      const id = crypto.randomUUID();
-      const target = window.open(location.href, "pdf-annotator");
-      return new Promise<string>((resolve) => {
-        window.addEventListener("message", (event) => {
-          if (event.data?.type === "pdf-annotator-ready") {
-            target?.postMessage(
-              { type: "pdf-annotator-open", id, handle },
-              location.origin,
-            );
-          } else if (
-            event.data?.type === "pdf-annotator-opened" &&
-            event.data.id === id
-          ) {
-            resolve("opened");
+      const channel = new BroadcastChannel("pdf-annotator-handoff");
+      let requests = 0;
+      const opened = new Promise<number>((resolve) => {
+        channel.onmessage = (event) => {
+          if (event.data?.id !== id) return;
+          if (event.data.type === "request") {
+            requests += 1;
+            channel.postMessage({ type: "handle", id, handle });
+          } else if (event.data.type === "opened") {
+            channel.close();
+            resolve(requests);
           }
-        });
+        };
       });
+      (window as unknown as { handoffOpened: Promise<number> }).handoffOpened =
+        opened;
     },
-    { bytes, name: NAME },
+    { bytes, name: NAME, id },
   );
+}
 
-  const annotator = await opened;
+test("a PDF the reference manager hands over opens, and Save writes back to its file", async ({
+  page,
+  context,
+}) => {
+  await page.goto("/");
+  const id = "handoff-1";
+  await serveHandoff(page, Array.from(await pdfBytes()), id);
+
+  const annotator = await context.newPage();
+  await annotator.goto(`/?open=${id}`);
   await expect(annotator.locator(TAB)).toHaveText([/library-paper/]);
-  expect(await answered).toBe("opened");
+  expect(
+    await page.evaluate(
+      () =>
+        (window as unknown as { handoffOpened: Promise<number> }).handoffOpened,
+    ),
+  ).toBeGreaterThan(0);
+  // The address no longer names the handoff, so a reload asks for nothing.
+  expect(new URL(annotator.url()).searchParams.has("open")).toBe(false);
 
   const before = await fileBytes(page);
   await drawStroke(annotator);
@@ -56,39 +67,21 @@ test("a PDF the reference manager hands over opens, and Save writes back to its 
   expect(saved.getPage(0).node.Annots()?.size()).toBe(1);
 });
 
-test("a file sent from another origin opens nothing", async ({ page }) => {
+test("an answer for another id, or no answer at all, opens nothing", async ({
+  page,
+  context,
+}) => {
   await page.goto("/");
-  await expect(page.getByRole("button", { name: "Open PDFs" })).toBeVisible();
-  const bytes = Array.from(await pdfBytes());
-  await page.evaluate(
-    async ({ bytes, name }) => {
-      const root = await navigator.storage.getDirectory();
-      async function write(fileName: string) {
-        const handle = await root.getFileHandle(fileName, { create: true });
-        const writable = await handle.createWritable();
-        await writable.write(new Uint8Array(bytes));
-        await writable.close();
-        return handle;
-      }
-      const elsewhere = await write("elsewhere.pdf");
-      const handle = await write(name);
+  await serveHandoff(page, Array.from(await pdfBytes()), "someone-else");
 
-      window.dispatchEvent(
-        new MessageEvent("message", {
-          origin: "https://elsewhere.example",
-          data: { type: "pdf-annotator-open", id: "a", handle: elsewhere },
-        }),
-      );
-      window.postMessage(
-        { type: "pdf-annotator-open", id: "b", handle },
-        location.origin,
-      );
-    },
-    { bytes, name: NAME },
-  );
-
-  // They arrive in order, so by the time this origin's file opens the other has been turned away.
-  await expect(page.locator(TAB)).toHaveText([/library-paper/]);
+  const annotator = await context.newPage();
+  await annotator.goto("/?open=nobody-answers");
+  await expect(
+    annotator.getByRole("button", { name: "Open PDFs" }),
+  ).toBeVisible();
+  // Past a repeat of the request, so it has been asked and turned down more than once.
+  await annotator.waitForTimeout(1_500);
+  await expect(annotator.locator(TAB)).toHaveCount(0);
 });
 
 async function pdfBytes() {

@@ -141,15 +141,31 @@ test("zooming redraws the annotation at the zoomed position and size", () => {
 
 test("an image stamp spins about its own centre, not the page origin", () => {
   const { shape } = renderShape({ ...stamp, rotation: 90 } as PdfAnnotation);
-  const image = shape.querySelector("image");
+  const turned = shape.querySelector("g > g");
+  const frame = shape.querySelector("svg");
 
   // Centre of the 60x60 box at (100, 132): rotating about anything else would fling the stamp off its own footprint.
   assert.equal(
-    image?.getAttribute("transform"),
+    turned?.getAttribute("transform"),
     "translate(130 162) rotate(90) translate(-30 -30)",
   );
-  assert.equal(image?.getAttribute("width"), "60");
-  assert.equal(image?.getAttribute("height"), "60");
+  assert.equal(frame?.getAttribute("width"), "60");
+  assert.equal(frame?.getAttribute("height"), "60");
+});
+
+test("a cropped image shows only the part its crop leaves, from the whole image", () => {
+  const { shape } = renderShape({
+    ...stamp,
+    crop: { left: 0.25, top: 0.5, right: 0, bottom: 0 },
+  } as PdfAnnotation);
+  const frame = shape.querySelector("svg");
+  const image = frame?.querySelector("image");
+
+  // The nested <svg> clips to its box; its viewBox picks out the visible part, in units of the whole image.
+  assert.equal(frame?.getAttribute("viewBox"), "0.25 0.5 0.75 0.5");
+  assert.equal(image?.getAttribute("width"), "1");
+  assert.equal(image?.getAttribute("height"), "1");
+  assert.equal(image?.getAttribute("preserveAspectRatio"), "none");
 });
 
 test("a text highlight's hit target is invisible but still catches the pointer", () => {
@@ -274,12 +290,31 @@ test("the highlight tool moves a highlight it is pressed on", () => {
   assert.deepEqual(calls.page, []);
 });
 
-test("the highlight tool swallows a press on an annotation it cannot move", () => {
+// Highlighting over a pen stroke, a note or anything else that is not a highlight highlights; it does not pick that mark up.
+test("the highlight tool presses through an annotation that is not a highlight", () => {
   const { calls, shape } = renderShape(note, { tool: "highlight" });
 
-  assert.equal(pressOn(shape), true, "no default is prevented");
+  assert.equal(pressOn(shape), true, "the press should not be claimed");
   assert.deepEqual(calls.selects, []);
   assert.deepEqual(calls.drags, []);
+  assert.deepEqual(calls.page, ["pointerdown"]);
+});
+
+test("a drawing tool presses through a mark of another kind to the page", () => {
+  for (const tool of ["freehandHighlight", "freeText", "stickyNote"] as const) {
+    const { calls, shape } = renderShape(highlight, { tool });
+
+    assert.equal(pressOn(shape), true, `${tool} should not claim the press`);
+    assert.deepEqual(calls.selects, []);
+    assert.deepEqual(calls.drags, []);
+    assert.deepEqual(calls.page, ["pointerdown"]);
+  }
+});
+
+test("a drawing tool still takes hold of a mark of its own kind", () => {
+  const { calls, shape } = renderShape(note, { tool: "stickyNote" });
+
+  pressOn(shape);
   assert.deepEqual(calls.page, []);
 });
 

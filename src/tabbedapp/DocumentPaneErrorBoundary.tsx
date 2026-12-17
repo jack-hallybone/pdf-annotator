@@ -2,7 +2,6 @@ import { Component, type ReactNode } from "react";
 
 type DocumentPaneErrorBoundaryProps = {
   children: ReactNode;
-  onCloseDocument: () => void;
   // The view went down without handing its session back, so everything since that tab was last parked is gone - the caller must stop treating the parked copy as current.
   onViewCrash: () => void;
 };
@@ -28,19 +27,13 @@ export class DocumentPaneErrorBoundary extends Component<
 
   override render() {
     if (this.state.error) {
+      // Only a message, kept to this one tab: the rest of the app carries on, and the tab closes like any other, from its own close button.
       return (
-        <div className="tabbedapp-document-pane tabbedapp-document-pane-error">
-          <div className="stack">
-            <p>This document&rsquo;s view failed to load.</p>
-            <div className="row">
-              <button onClick={() => window.location.reload()} type="button">
-                Reload page
-              </button>
-              <button onClick={this.props.onCloseDocument} type="button">
-                Close this tab
-              </button>
-            </div>
-          </div>
+        <div
+          className="tabbedapp-document-pane tabbedapp-document-pane-error"
+          role="alert"
+        >
+          <p>This document failed to load.</p>
         </div>
       );
     }

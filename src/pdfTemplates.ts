@@ -18,7 +18,7 @@ const templateLineColor = rgb(0.58, 0.66, 0.7);
 const templateDividerColor = rgb(0.5, 0.56, 0.58);
 const templateMarginColor = rgb(0.68, 0.72, 0.74);
 
-export async function createPdfTemplate(kind: PdfTemplateKind) {
+async function createEmptyPdf() {
   const pdfDoc = await PDFDocument.create();
   // Overrides pdf-lib's own default Producer/Creator string: a template this app creates from nothing must not name anything else, personal or not.
   pdfDoc.setAuthor("");
@@ -27,6 +27,18 @@ export async function createPdfTemplate(kind: PdfTemplateKind) {
   pdfDoc.setProducer("PDF Annotator");
   pdfDoc.setSubject("");
   pdfDoc.setTitle("");
+  return pdfDoc;
+}
+
+// One blank page of any size, in PDF units.
+export async function createBlankPdf(size: [number, number]) {
+  const pdfDoc = await createEmptyPdf();
+  pdfDoc.addPage(size);
+  return { bytes: await pdfDoc.save() };
+}
+
+export async function createPdfTemplate(kind: PdfTemplateKind) {
+  const pdfDoc = await createEmptyPdf();
   const page = pdfDoc.addPage(A4_SIZE);
 
   if (kind === "a4Lined") {

@@ -1,5 +1,6 @@
 import {
   type CSSProperties,
+  type PointerEvent as ReactPointerEvent,
   type Dispatch,
   type ReactNode,
   type SetStateAction,
@@ -23,7 +24,12 @@ import {
   hasAnnotationContent,
   normalizeAnnotationLayout,
 } from "./annotationState";
-import { annotationBounds, moveAnnotation } from "./annotationGeometry";
+import {
+  annotationBounds,
+  moveAnnotation,
+  rectToQuadPoints,
+  rotatedAnnotationRect,
+} from "./annotationGeometry";
 import {
   ANNOTATION_CLIPBOARD_TYPE,
   hasAnnotationClipboard,
@@ -31,7 +37,6 @@ import {
   writeAnnotationClipboard,
 } from "./annotationClipboard";
 import { PdfPageView } from "./PdfPageView";
-import { getSelectedTextRects, selectedTextInLayer } from "./textLayerGeometry";
 import {
   assertAnnotationsTextIsSupported,
   UnsupportedAnnotationTextError,
@@ -79,6 +84,22 @@ import {
   scrollContainerPaddingTop,
 } from "./scrollGeometry";
 import { useDocumentFind } from "./useDocumentFind";
+import { clientPointToViewportPoint } from "./pagePointerGeometry";
+import type { TextHitRect } from "./pagePointerGeometry";
+import {
+  getSelectedTextRects,
+  getTextLayerRects,
+  joinTextLayerSegments,
+  selectedTextInLayer,
+  textLayerSegmentsInRange,
+  textLayerSegmentsToHighlightRects,
+  type TextLayerRect,
+} from "./textLayerGeometry";
+import {
+  sweepFocusIndex,
+  sweepRangeOnPage,
+  type TextHighlightSweep,
+} from "./textHighlightSweep";
 import type { PdfDocumentEditorFindResults } from "./useDocumentFind";
 import { usePdfDocumentEditorZoom } from "./usePdfDocumentEditorZoom";
 import { useRenderLatestRef } from "./useRenderLatestRef";
@@ -88,6 +109,7 @@ import {
   viewOwnsWindowGesture,
 } from "./viewGestureOwnership";
 import { useDocumentModel } from "./useDocumentModel";
+import type { DocumentBusyOperation } from "./useDocumentModel";
 import type {
   PdfDocumentEditorCloseRequest,
   PdfDocumentEditorModel,
@@ -142,6 +164,23 @@ export type {
 } from "./viewSnapshot";
 export type { PdfDocumentEditorFindResults } from "./useDocumentFind";
 
+// How long after a wheel turn or a scroll key a scroll of the view counts as the reader's own.
+const READER_SCROLL_INTENT_MS = 400;
+const READER_SCROLL_KEYS = new Set([
+  "ArrowDown",
+  "ArrowLeft",
+  "ArrowRight",
+  "ArrowUp",
+  "End",
+  "Home",
+  "PageDown",
+  "PageUp",
+  " ",
+]);
+// A press outside the view in these keeps the selection: a host marks the panels that edit the selected annotation, and a dialog may be asking about it.
+const SELECTION_KEEPING_SURROUNDINGS =
+  '[data-keeps-annotation-selection], [role="dialog"], [role="alertdialog"], [aria-modal="true"]';
+
 export type PdfDocumentEditorReadOnlyState = {
   /** The file can also be edited as itself and saved over (unlockOriginal), not only copied (enableEditing). */
   canUnlockOriginal: boolean;
@@ -167,12 +206,15 @@ export type PdfDocumentEditorHandle = {
   ) => Promise<boolean>;
 
   // Page surgery: these rewrite the document and its annotation and undo state together.
-  appendDocument: () => Promise<void>;
+  // Brings another PDF's pages in after `afterPageIndex`, or at the end when it is left out.
+  appendDocument: (afterPageIndex?: number) => Promise<void>;
   deletePage: (pageIndex?: number) => Promise<void>;
   insertPage: (
     pageIndex?: number,
     position?: "before" | "after",
     kind?: "blank" | "lined",
+    // PDF units, for a blank page; left out, it takes its neighbour's size.
+    size?: [number, number],
   ) => Promise<void>;
   reorderPages: (pageIndex: number, direction: 1 | -1) => Promise<void>;
   rotatePage: (pageIndex?: number) => Promise<void>;
@@ -250,6 +292,9 @@ export type PdfDocumentEditorViewState = {
 };
 
 // A host mounting two views over one document passes these twice and the document options once.
+// Long enough to catch the eye after the scroll, short enough not to linger as a second selection.
+const ANNOTATION_FLASH_MS = 1600;
+
 export type PdfDocumentEditorViewportProps = {
   // The one place a host may put its own UI inside the core, for chrome that needs viewport coordinates.
   children?: (view: PdfDocumentEditorViewState) => ReactNode;
@@ -273,6 +318,8 @@ export type PdfDocumentEditorViewportProps = {
   onFindResultsChange?: (results: PdfDocumentEditorFindResults) => void;
   // Reported as well as exposed on the view state: the host draws this outside the overlay slot.
   onReadOnlyChange?: (state: PdfDocumentEditorReadOnlyState) => void;
+  /** The selection toolbar's Comment button. Absent, the button is not shown: the core has nowhere of its own to write a comment. */
+  onRequestAnnotationComment?: (annotationId: string) => void;
   onShowAnnotationsChange?: (showAnnotations: boolean) => void;
   /** The core asking for a different tool - after placing text, on Escape. */
   onToolChange?: (tool: Tool) => void;
@@ -294,7 +341,7 @@ export type PdfDocumentEditorSharedProps = PdfDocumentEditorCapabilities & {
   manageDocumentTitle?: boolean;
   onClose: () => void;
   onDirtyChange?: (hasUnsavedChanges: boolean) => void;
-  onBusyChange?: (busy: boolean) => void;
+  onBusyChange?: (busy: boolean, operation?: DocumentBusyOperation) => void;
   // Followed by onSessionRestore when a cached session is being put back.
   onDocumentReset?: () => void;
   // New bytes are mounted: after a load, a page operation, or an undo of one.
@@ -343,6 +390,7 @@ export const PdfDocumentEditorViewport = forwardRef<
     onFindRequest,
     onFindResultsChange,
     onReadOnlyChange,
+    onRequestAnnotationComment,
     onShowAnnotationsChange,
     onToolChange,
     showAnnotations = true,
@@ -352,6 +400,42 @@ export const PdfDocumentEditorViewport = forwardRef<
   },
   ref,
 ) {
+  const requestAnnotationCommentEvent = useEventCallback(
+    (annotationId: string) => onRequestAnnotationComment?.(annotationId),
+  );
+  // An annotation opened from a list is marked on its page for a moment, so the eye finds it without its selection toolbar opening over the list.
+  const [textHighlightSweep, setTextHighlightSweep] =
+    useState<TextHighlightSweep | null>(null);
+  // Each swept page's text geometry, measured once per sweep: reading it walks every character of the page's text layer.
+  const sweepGeometryRef = useRef<
+    Map<number, { hitRects: TextHitRect[]; textRects: TextLayerRect[] }>
+  >(new Map());
+  const [flashedAnnotation, setFlashedAnnotation] = useState<{
+    id: string;
+    pageIndex: number;
+  } | null>(null);
+  const flashTimerRef = useRef<number | null>(null);
+  useEffect(
+    () => () => {
+      if (flashTimerRef.current !== null) {
+        window.clearTimeout(flashTimerRef.current);
+      }
+    },
+    [],
+  );
+  function flashAnnotation(annotation: { id: string; pageIndex: number }) {
+    if (flashTimerRef.current !== null) {
+      window.clearTimeout(flashTimerRef.current);
+    }
+    setFlashedAnnotation({
+      id: annotation.id,
+      pageIndex: annotation.pageIndex,
+    });
+    flashTimerRef.current = window.setTimeout(() => {
+      flashTimerRef.current = null;
+      setFlashedAnnotation(null);
+    }, ANNOTATION_FLASH_MS);
+  }
   const scrollContainerRef = useRef<HTMLElement | null>(null);
   const documentEditorRootRef = useRef<HTMLDivElement | null>(null);
   const pagesLayerRef = useRef<HTMLDivElement | null>(null);
@@ -500,7 +584,7 @@ export const PdfDocumentEditorViewport = forwardRef<
     pdfDoc,
     query: findQuery,
   });
-  // A stable identity that always calls the host's latest: PdfPageView's memo ignores callback props, so a page that has not re-rendered keeps whichever callback it was first handed - one from before an "Always allow", say.
+  // A stable identity that always calls the host's latest: PdfPageView's memo ignores callback props, so a page that has not re-rendered keeps whichever callback it was first handed - one from before the host last changed it, say.
   const onExternalLinkRequestRef = useRenderLatestRef(onExternalLinkRequest);
   const handleExternalLinkRequest = useCallback(
     (url: string) => onExternalLinkRequestRef.current?.(url),
@@ -544,6 +628,151 @@ export const PdfDocumentEditorViewport = forwardRef<
     }
   }
   const loadVisiblePageBandEvent = useEventCallback(loadVisiblePageBand);
+
+  // A selection's toolbar lives on its page, so once the reader scrolls every selected annotation out of view the toolbar is somewhere they cannot see, still holding the selection. Dropped then, as Escape would - but only once the selection has been on screen, so a selection made from a list before its page scrolls into view is kept.
+  const selectionSeenRef = useRef(false);
+  const selectionPagesKey = selectedAnnotationIds.join("\u0000");
+  useEffect(() => {
+    selectionSeenRef.current = false;
+  }, [selectionPagesKey]);
+  function dismissSelectionOutOfView() {
+    if (selectedAnnotationIds.length === 0 || focusedAnnotationId) {
+      return;
+    }
+    const selectedIds = new Set(selectedAnnotationIds);
+    const shown = annotationsRef.current.some(
+      (annotation) =>
+        selectedIds.has(annotation.id) &&
+        annotation.pageIndex >= visiblePageRange.start &&
+        annotation.pageIndex <= visiblePageRange.end,
+    );
+    if (shown) {
+      selectionSeenRef.current = true;
+      return;
+    }
+    if (selectionSeenRef.current) {
+      dismissSelection();
+    }
+  }
+  const dismissSelectionOutOfViewEvent = useEventCallback(
+    dismissSelectionOutOfView,
+  );
+  useEffect(() => {
+    dismissSelectionOutOfViewEvent();
+  }, [dismissSelectionOutOfViewEvent, visiblePageRange, selectionPagesKey]);
+
+  // As Escape does, without changing the tool.
+  function dismissSelection() {
+    if (!finishCurrentAnnotationEditWithValidation()) {
+      setSelectedAnnotationIds([]);
+    }
+    setFocusedAnnotationId(null);
+  }
+
+  // A press beside the pages, in the grey around them, drops the selection as a press on an empty part of a page does.
+  function handleScrollRootPointerDown(event: ReactPointerEvent<HTMLElement>) {
+    const target = event.target as Element | null;
+    if (
+      selectedAnnotationIds.length === 0 ||
+      !target ||
+      target.closest(".pdfdocumenteditor-page")
+    ) {
+      return;
+    }
+    dismissSelection();
+  }
+
+  // The selection's toolbar is held inside the visible part of its page, so a scroll or zoom left it hanging away from its annotation. A scroll the reader makes, a zoom, or a press outside this view drops the selection as Escape does; a scroll the app makes, to show an annotation picked from a list, keeps it.
+  const dismissSelectionOnGesture = useEventCallback(() => {
+    if (selectedAnnotationIds.length > 0 || focusedAnnotationId) {
+      dismissSelection();
+    }
+  });
+  useEffect(() => {
+    const container = scrollContainerRef.current;
+    const root = documentEditorRootRef.current;
+    if (!container || !root) {
+      return;
+    }
+
+    let intentUntil = 0;
+    let touching = false;
+    let scrollbarHeld = false;
+    const noteIntent = () => {
+      intentUntil = performance.now() + READER_SCROLL_INTENT_MS;
+    };
+    function handleWheel(event: WheelEvent) {
+      if (!event.ctrlKey && !event.metaKey) {
+        noteIntent();
+      }
+    }
+    // Bubbling, so a key a handler took for itself (an arrow nudging the selection) has defaultPrevented set by now.
+    function handleKeyDown(event: KeyboardEvent) {
+      if (
+        !event.defaultPrevented &&
+        READER_SCROLL_KEYS.has(event.key) &&
+        !isTextEntryTarget(event.target) &&
+        viewOwnsWindowGesture(root, event.target)
+      ) {
+        noteIntent();
+      }
+    }
+    function handleTouch(event: TouchEvent) {
+      touching = event.touches.length > 0;
+    }
+    function handlePointerDown(event: PointerEvent) {
+      const target = event.target;
+      if (!(target instanceof Element)) {
+        return;
+      }
+      if (root!.contains(target)) {
+        scrollbarHeld = Boolean(target.closest(".pdfdocumenteditor-scrollbar"));
+        // A press that selects ends the wheel's grace, or the last of its momentum would drop the new selection.
+        intentUntil = 0;
+        return;
+      }
+      if (!target.closest(SELECTION_KEEPING_SURROUNDINGS)) {
+        dismissSelectionOnGesture();
+      }
+    }
+    function handlePointerUp() {
+      scrollbarHeld = false;
+    }
+    function handleScroll() {
+      if (touching || scrollbarHeld || performance.now() < intentUntil) {
+        dismissSelectionOnGesture();
+      }
+    }
+
+    container.addEventListener("wheel", handleWheel, { passive: true });
+    container.addEventListener("scroll", handleScroll, { passive: true });
+    root.addEventListener("touchstart", handleTouch, { passive: true });
+    window.addEventListener("touchend", handleTouch, { passive: true });
+    window.addEventListener("touchcancel", handleTouch, { passive: true });
+    window.addEventListener("keydown", handleKeyDown);
+    window.addEventListener("pointerdown", handlePointerDown, true);
+    window.addEventListener("pointerup", handlePointerUp, true);
+    window.addEventListener("pointercancel", handlePointerUp, true);
+    return () => {
+      container.removeEventListener("wheel", handleWheel);
+      container.removeEventListener("scroll", handleScroll);
+      root.removeEventListener("touchstart", handleTouch);
+      window.removeEventListener("touchend", handleTouch);
+      window.removeEventListener("touchcancel", handleTouch);
+      window.removeEventListener("keydown", handleKeyDown);
+      window.removeEventListener("pointerdown", handlePointerDown, true);
+      window.removeEventListener("pointerup", handlePointerUp, true);
+      window.removeEventListener("pointercancel", handlePointerUp, true);
+    };
+  }, [dismissSelectionOnGesture]);
+  const previousScaleRef = useRef(scale);
+  useEffect(() => {
+    if (previousScaleRef.current !== scale) {
+      previousScaleRef.current = scale;
+      dismissSelectionOnGesture();
+    }
+  }, [dismissSelectionOnGesture, scale]);
+
   const handlePageReady = useCallback((pageIndex: number) => {
     if (pageIndex === initialVisualPageIndexRef.current) {
       initialBaseLayerReadyRef.current = true;
@@ -1225,6 +1454,190 @@ export const PdfDocumentEditorViewport = forwardRef<
     setFocusedAnnotationId(null);
   }
 
+  function sweepPageGeometry(pageIndex: number) {
+    const cached = sweepGeometryRef.current.get(pageIndex);
+    if (cached) {
+      return cached;
+    }
+    const pageElement = scrollContainerRef.current?.querySelector<HTMLElement>(
+      `[data-page-index="${pageIndex}"] .pdfdocumenteditor-page`,
+    );
+    const page = pagesRef.current[pageIndex];
+    if (!pageElement || !page) {
+      return null;
+    }
+    const viewport = page.getViewport({ scale });
+    const textRects = getTextLayerRects(
+      pageElement.querySelector<HTMLElement>(".textLayer"),
+      pageElement,
+      viewport,
+    );
+    const geometry = {
+      textRects,
+      hitRects: textRects.map((textRect) => ({
+        ...textRect,
+        viewportRect: pdfRectToViewportRect(textRect.rect, viewport),
+      })),
+    };
+    sweepGeometryRef.current.set(pageIndex, geometry);
+    return geometry;
+  }
+
+  // Where a highlight-tool drag that began at `anchorIndex` on `anchorPage` reaches with the pointer at (clientX, clientY), or null while the pointer is still over the page it began on, or over no rendered page.
+  function resolveTextHighlightSweep(
+    anchorPage: number,
+    anchorIndex: number,
+    clientX: number,
+    clientY: number,
+  ): TextHighlightSweep | null {
+    const container = scrollContainerRef.current;
+    if (!container) {
+      return null;
+    }
+    let focusElement: HTMLElement | null = null;
+    for (const pageElement of container.querySelectorAll<HTMLElement>(
+      ".pdfdocumenteditor-page",
+    )) {
+      const rect = pageElement.getBoundingClientRect();
+      if (clientY >= rect.top && clientY <= rect.bottom) {
+        focusElement = pageElement;
+        if (clientX >= rect.left && clientX <= rect.right) {
+          break;
+        }
+      }
+    }
+    const focusPage = pageIndexFromElement(focusElement);
+    const page = focusPage === null ? null : pagesRef.current[focusPage];
+    if (
+      !focusElement ||
+      focusPage === null ||
+      !page ||
+      focusPage === anchorPage
+    ) {
+      return null;
+    }
+    const geometry = sweepPageGeometry(focusPage);
+    if (!geometry) {
+      return null;
+    }
+    const point = clientPointToViewportPoint(
+      clientX,
+      clientY,
+      focusElement.getBoundingClientRect(),
+      page.getViewport({ scale }),
+    );
+    return {
+      anchorPage,
+      anchorIndex,
+      focusPage,
+      focusIndex: sweepFocusIndex(
+        point,
+        geometry.hitRects,
+        focusPage > anchorPage,
+      ),
+    };
+  }
+
+  // Called by the page a highlight-tool drag began on as the pointer moves: true while the drag reaches another page, and the pages it covers show it.
+  function handleTextHighlightSweep(
+    anchorPage: number,
+    anchorIndex: number,
+    clientX: number,
+    clientY: number,
+  ) {
+    const sweep = resolveTextHighlightSweep(
+      anchorPage,
+      anchorIndex,
+      clientX,
+      clientY,
+    );
+    setTextHighlightSweep((current) =>
+      current === sweep ||
+      (current &&
+        sweep &&
+        current.anchorPage === sweep.anchorPage &&
+        current.anchorIndex === sweep.anchorIndex &&
+        current.focusPage === sweep.focusPage &&
+        current.focusIndex === sweep.focusIndex)
+        ? current
+        : sweep,
+    );
+    return sweep !== null;
+  }
+
+  function endTextHighlightSweep() {
+    setTextHighlightSweep(null);
+    sweepGeometryRef.current.clear();
+  }
+
+  // Called by the page a highlight-tool drag began on when it ends: when the drag reached another page, highlights each page it covers with that page's own text, as one undo step, and returns true.
+  function commitTextHighlightSweep(
+    anchorPage: number,
+    anchorIndex: number,
+    clientX: number,
+    clientY: number,
+  ) {
+    const sweep = resolveTextHighlightSweep(
+      anchorPage,
+      anchorIndex,
+      clientX,
+      clientY,
+    );
+    if (!sweep || readOnly || busyRef.current) {
+      endTextHighlightSweep();
+      return false;
+    }
+
+    const highlights: PdfAnnotation[] = [];
+    const low = Math.min(sweep.anchorPage, sweep.focusPage);
+    const high = Math.max(sweep.anchorPage, sweep.focusPage);
+    for (let pageIndex = low; pageIndex <= high; pageIndex += 1) {
+      const geometry = sweepPageGeometry(pageIndex);
+      const range = geometry
+        ? sweepRangeOnPage(sweep, pageIndex, geometry.textRects.length)
+        : null;
+      if (!geometry || !range) {
+        continue;
+      }
+      const segments = textLayerSegmentsInRange(
+        geometry.textRects,
+        range.start,
+        range.end,
+      );
+      const coveredText = joinTextLayerSegments(segments);
+      const rects = textLayerSegmentsToHighlightRects(segments);
+      if (rects.length === 0 || !coveredText.trim()) {
+        continue;
+      }
+      highlights.push({
+        id: crypto.randomUUID(),
+        kind: "textHighlight",
+        pageIndex,
+        rects,
+        quadPoints: rects.map(rectToQuadPoints),
+        color: toolSettings.highlightColor,
+        opacity: toolSettings.highlightOpacity,
+        comment: "",
+        coveredText,
+      });
+    }
+    endTextHighlightSweep();
+
+    if (highlights.length > 0) {
+      for (const highlight of highlights) {
+        managedAnnotationPagesRef.current.add(highlight.pageIndex);
+      }
+      onShowAnnotationsChange?.(true);
+      commitAnnotations(
+        (current) => [...current, ...highlights.map(normalizeAnnotationLayout)],
+        { assumeChanged: true },
+      );
+      setSelectedAnnotationIds([]);
+      setFocusedAnnotationId(null);
+    }
+    return true;
+  }
+
   async function handleAddImageFromFile(file: File) {
     await addPreparedImageAnnotation(() => prepareImageStampFromFile(file));
   }
@@ -1429,8 +1842,10 @@ export const PdfDocumentEditorViewport = forwardRef<
     const pageBounds = pagePdfBounds(viewport);
     const pageWidth = pageBounds.x2 - pageBounds.x1;
     const pageHeight = pageBounds.y2 - pageBounds.y1;
-    const naturalWidth = image.widthPx * 0.5;
-    const naturalHeight = image.heightPx * 0.5;
+    // A photo the camera held sideways shows turned, so it is fitted by the size it shows at; `rect` is then the unturned frame around the same centre.
+    const turned = image.rotation === 90 || image.rotation === 270;
+    const naturalWidth = (turned ? image.heightPx : image.widthPx) * 0.5;
+    const naturalHeight = (turned ? image.widthPx : image.heightPx) * 0.5;
     const fitScale = Math.min(
       1,
       (pageWidth * 0.6) / Math.max(1, naturalWidth),
@@ -1442,16 +1857,18 @@ export const PdfDocumentEditorViewport = forwardRef<
       x: pageBounds.x1 + pageWidth / 2,
       y: pageBounds.y1 + pageHeight / 2,
     };
-    const rect: PdfRect = {
-      x1: clamp(center.x - width / 2, pageBounds.x1, pageBounds.x2 - width),
-      x2:
-        clamp(center.x - width / 2, pageBounds.x1, pageBounds.x2 - width) +
-        width,
-      y1: clamp(center.y - height / 2, pageBounds.y1, pageBounds.y2 - height),
-      y2:
-        clamp(center.y - height / 2, pageBounds.y1, pageBounds.y2 - height) +
-        height,
-    };
+    const x1 = clamp(
+      center.x - width / 2,
+      pageBounds.x1,
+      pageBounds.x2 - width,
+    );
+    const y1 = clamp(
+      center.y - height / 2,
+      pageBounds.y1,
+      pageBounds.y2 - height,
+    );
+    const shown: PdfRect = { x1, x2: x1 + width, y1, y2: y1 + height };
+    const rect = rotatedAnnotationRect(shown, image.rotation);
 
     return {
       id: crypto.randomUUID(),
@@ -1462,6 +1879,7 @@ export const PdfDocumentEditorViewport = forwardRef<
       mimeType: image.mimeType,
       pageIndex,
       rect,
+      ...(image.rotation ? { rotation: image.rotation } : {}),
       widthPx: image.widthPx,
     } satisfies PdfAnnotation;
   }
@@ -1559,7 +1977,9 @@ export const PdfDocumentEditorViewport = forwardRef<
       (candidate) => candidate.id === annotationId,
     );
     if (annotation) {
-      void jumpRememberingBack(() => navigateToAnnotation(annotation));
+      void jumpRememberingBack(() => navigateToAnnotation(annotation)).then(
+        () => flashAnnotation(annotation),
+      );
     }
   }
 
@@ -2376,6 +2796,7 @@ export const PdfDocumentEditorViewport = forwardRef<
                 event.preventDefault();
               }
             }}
+            onPointerDown={handleScrollRootPointerDown}
             ref={scrollContainerRef}
           >
             <div className="pdfdocumenteditor-pages" ref={pagesLayerRef}>
@@ -2410,6 +2831,16 @@ export const PdfDocumentEditorViewport = forwardRef<
                           onAddAnnotation={handleAddAnnotation}
                           onDeleteAnnotations={deleteAnnotations}
                           focusedAnnotationId={focusedAnnotationId}
+                          flashedAnnotationId={
+                            flashedAnnotation?.pageIndex === index
+                              ? flashedAnnotation.id
+                              : null
+                          }
+                          onRequestComment={
+                            onRequestAnnotationComment
+                              ? requestAnnotationCommentEvent
+                              : undefined
+                          }
                           onFocusAnnotationConsumed={
                             handleFocusAnnotationConsumed
                           }
@@ -2419,6 +2850,24 @@ export const PdfDocumentEditorViewport = forwardRef<
                           }
                           onExternalLinkRequest={handleExternalLinkRequest}
                           onHighlightTextSelection={highlightTextSelection}
+                          onTextHighlightSweep={handleTextHighlightSweep}
+                          onCommitTextHighlightSweep={commitTextHighlightSweep}
+                          onCancelTextHighlightSweep={endTextHighlightSweep}
+                          textHighlightSweep={
+                            textHighlightSweep &&
+                            index >=
+                              Math.min(
+                                textHighlightSweep.anchorPage,
+                                textHighlightSweep.focusPage,
+                              ) &&
+                            index <=
+                              Math.max(
+                                textHighlightSweep.anchorPage,
+                                textHighlightSweep.focusPage,
+                              )
+                              ? textHighlightSweep
+                              : null
+                          }
                           onBeginAnnotationEdit={beginAnnotationEdit}
                           onMoveAnnotationsToPage={handleMoveAnnotationsToPage}
                           onSelectAnnotations={handleSelectAnnotations}
@@ -2498,6 +2947,7 @@ export const PdfDocumentEditor = forwardRef<
     onSessionRestore,
     pickImageFile,
     pickMergePdfFile,
+    printHighlightUnderlines = false,
     printTarget = null,
     secondView = false,
     source,
@@ -2513,6 +2963,8 @@ export const PdfDocumentEditor = forwardRef<
   const setSplitRatio = onSplitRatioChange ?? setUncontrolledSplitRatio;
   const splitResizer = useSplitResizer({
     axis: splitDirection,
+    // Only the first view carries the host's floating chrome (tools, zoom, page and file actions). Dragged down to the usual 20%, it was too short or narrow for that chrome, and the tool dock sat over the zoom controls and off the pane, so the first view keeps room for it and the second gives way instead.
+    minPrimaryPx: splitDirection === "row" ? 384 : 608,
     ratio: splitRatio,
     setRatio: setSplitRatio,
   });
@@ -2536,6 +2988,7 @@ export const PdfDocumentEditor = forwardRef<
     onToolChange: viewport.onToolChange,
     pickImageFile,
     pickMergePdfFile,
+    printHighlightUnderlines,
     printTarget,
     showAnnotations: viewport.showAnnotations,
     source,

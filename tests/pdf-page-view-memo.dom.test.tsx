@@ -24,6 +24,11 @@ const DATA_PROPS: Record<string, [unknown, unknown]> = {
   annotations: [[], []],
   findCurrentMatch: [null, 0],
   findMatches: [null, new Int32Array([0, 1])],
+  flashedAnnotationId: [null, "annotation-1"],
+  textHighlightSweep: [
+    null,
+    { anchorPage: 0, anchorIndex: 0, focusPage: 1, focusIndex: 0 },
+  ],
   focusedAnnotationId: [null, "annotation-1"],
   page: [{ pageNumber: 1 }, { pageNumber: 2 }],
   pageCount: [3, 4],

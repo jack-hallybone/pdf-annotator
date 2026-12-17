@@ -2,7 +2,7 @@
 @import "../documentShell.css";
 @import "../splitResizer.css";
 
-/* src/theme.css is imported by this file and no other. It is the canonical version of a stylesheet four other projects copy, so this app's own styling goes here, not there. */
+/* src/theme.css is imported by this file and no other. It holds the app-wide tokens and base styles; this editor's own styling goes here. */
 
 /* A new value snaps to theme.css's nearest existing token rather than defining a one-off, even at the cost of a small visual difference. */
 
@@ -215,6 +215,16 @@ textarea {
   background: var(--app-page);
   overflow: hidden;
   position: relative;
+}
+
+/* An open selection toolbar may sit past the page's edge (see visiblePageBounds), so that page lets it show and is raised over the page after it. */
+.pdfdocumenteditor-page:has(.selection-toolbar) {
+  overflow: visible;
+  z-index: 6;
+}
+.pdfdocumenteditor-page:has(.selection-toolbar)
+  .pdfdocumenteditor-interaction-layer {
+  overflow: visible;
 }
 
 .pdfdocumenteditor-page[data-tool="draw"],
@@ -471,6 +481,8 @@ textarea {
 
 /* Suppresses the iOS Safari selection callout over the highlight button. */
 .pdfdocumenteditor-page .textLayer {
+  /* A text layer holds a span for each run of text, thousands on a dense page, and any change on the page above it (a tool's touch-action, the zoom) restyles every one: switching tools on a dozen dense pages took a third of a second. Skipped while far off screen, only the pages in view are restyled. Its size, clipping and stacking are already its own (absolute, inset 0, overflow clip, z-index 0), so the containment changes nothing else. */
+  content-visibility: auto;
   -webkit-touch-callout: none;
   pointer-events: auto;
 }
@@ -672,4 +684,54 @@ textarea {
   .pdfdocumenteditor-page {
     box-shadow: none !important;
   }
+}
+
+/* An annotation opened from the list: a ring that fades, drawn over the page but never in the way of a press. */
+.pdfdocumenteditor-annotation-flash {
+  animation: pdfdocumenteditor-annotation-flash 1.6s ease-out forwards;
+  border: 2px solid var(--app-selection);
+  border-radius: var(--theme-radius-md);
+  box-shadow: 0 0 0 4px rgb(from var(--app-selection) r g b / 0.25);
+  pointer-events: none;
+  position: absolute;
+  z-index: 7;
+}
+
+@keyframes pdfdocumenteditor-annotation-flash {
+  0%,
+  60% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pdfdocumenteditor-annotation-flash {
+    animation: none;
+  }
+}
+
+/* An image's right-click menu (ImageContextMenu.tsx), placed at the pointer within the page. */
+.image-context-menu {
+  position: absolute;
+  width: max-content;
+  min-width: 12rem;
+}
+
+.image-context-menu-icon {
+  flex: 0 0 0.875rem;
+  opacity: 0.86;
+}
+
+.image-context-menu-note {
+  color: var(--theme-ink-muted);
+  font-size: var(--theme-text-xs);
+  padding: var(--theme-space-xs) var(--theme-space-sm) 0;
+}
+
+/* While an image is being cropped, its handles take the pointer over the page under them. */
+.image-crop-handle {
+  pointer-events: auto;
 }

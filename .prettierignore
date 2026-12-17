@@ -10,8 +10,5 @@ test-results
 *.pdf
 src/browserapp/assets
 
-# The canonical version of the stylesheet four other projects copy byte for byte (see its header): it changes only when someone means to change it, never as a side effect of `npm run format`, and .gitignore does not keep prettier off it.
-src/theme.css
-
 # Generated from the dependency tree; reformatting it would fork it from what the generator emits.
 THIRD-PARTY-NOTICES.md

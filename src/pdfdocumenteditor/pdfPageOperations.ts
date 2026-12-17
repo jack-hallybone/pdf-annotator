@@ -32,7 +32,7 @@ import {
   metadataStreamWithoutPdfAClaim,
   pageTreeRepeatsABranch,
   pdfAClaimingMetadataRefs,
-  verifyEditedPdfProtectionClaims,
+  verifyEditedPdfDocumentProtectionClaims,
 } from "./pdfProtection";
 
 const pdfaOutputIntentSubtypePrefix = "/GTS_PDFA";
@@ -109,7 +109,7 @@ export async function saveEditedPdf(pdfDoc: PDFDocument) {
   // Every edit path ends here, so one full sweep is where a deleted annotation's old /AP, an orphaned popup, or a dropped page's residue actually leaves the file, instead of riding along unreachable.
   sweepUnreachableObjects(pdfDoc);
   const output = await pdfDoc.save(pdfSaveOptions);
-  const protection = await verifyEditedPdfProtectionClaims(output);
+  const protection = verifyEditedPdfDocumentProtectionClaims(pdfDoc, output);
   if (!protection.verified) {
     throw new PdfProtectionSanitizationError(
       "The edited PDF could not be verified after saving. No file was written.",
@@ -500,6 +500,7 @@ function bakeInheritedPageAttributes(
 
 const EMPTY_INHERITABLE_SKIP_SET: ReadonlySet<string> = new Set();
 const TEMPLATE_MODELLED_PAGE_SKIP: ReadonlySet<string> = new Set(["Rotate"]);
+const SIZED_PAGE_SKIP: ReadonlySet<string> = new Set(["Rotate", "CropBox"]);
 
 // /PageLabels/Nums is a run-length list of (page-index, label-scheme) pairs in ascending order: each entry's scheme covers every page up to the next entry's index. A structural edit changes what index every later page sits at, so without this the label meant for one page keeps showing on whatever page a later insert or delete left at that same index.
 function pageLabelsNums(pdfDoc: PDFDocument) {
@@ -573,19 +574,21 @@ function shiftPageLabelsForInsertion(
   );
 }
 
+// `size`, in PDF units, when the page is not to take its neighbour's: then the neighbour's /CropBox would cut the new page to the old shape, so it is not inherited either.
 export async function addBlankPageAt(
   bytes: Uint8Array,
   pageIndex: number,
   templatePageIndex: number,
+  size?: [number, number],
 ) {
   const pdfDoc = await loadEditablePdf(bytes);
   const sourcePage = pdfDoc.getPage(templatePageIndex);
   const { width, height } = sourcePage.getSize();
-  const page = pdfDoc.insertPage(pageIndex, [width, height]);
+  const page = pdfDoc.insertPage(pageIndex, size ?? [width, height]);
   bakeInheritedPageAttributes(
     page.node,
     sourcePage.node,
-    TEMPLATE_MODELLED_PAGE_SKIP,
+    size ? SIZED_PAGE_SKIP : TEMPLATE_MODELLED_PAGE_SKIP,
   );
   shiftPageLabelsForInsertion(pdfDoc, pageIndex, 1);
   return saveEditedPdf(pdfDoc);

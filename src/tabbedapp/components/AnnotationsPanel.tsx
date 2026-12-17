@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { Copy, Star } from "lucide-react";
 import { MAX_ANNOTATION_COMMENT_LENGTH } from "../../pdfdocumenteditor";
 import type { PdfAnnotation } from "../../pdfdocumenteditor";
+import { useRenderLatestRef } from "../../pdfdocumenteditor/useRenderLatestRef";
 import {
   annotationColorCounts,
   filterAnnotationRows,
@@ -24,7 +25,10 @@ export function AnnotationsPanel({
   readOnly,
   rows,
   selectedAnnotationIds,
+  commentFocusRequest = null,
 }: {
+  /** Set when the reader asked, from the page, to write this annotation's comment: its field takes focus. `key` changes with each ask. */
+  commentFocusRequest?: { annotationId: string; key: number } | null;
   /** Until this is true, an empty list does not mean the document has none. */
   complete: boolean;
   filter: AnnotationListFilter;
@@ -45,6 +49,25 @@ export function AnnotationsPanel({
     selectedAnnotationIds.length === 1 ? selectedAnnotationIds[0] : null;
   const [openRowId, setOpenRowId] = useState<string | null>(null);
   const openId = selectedId ?? openRowId;
+  // One set of row actions for the panel's lifetime, reaching the latest handlers through a ref, so a row is drawn again only when what it shows changes: with thousands of annotations, every import or edit drew every row.
+  const handlersRef = useRenderLatestRef({
+    onRevealAnnotation,
+    onSetBookmarked,
+    onSetComment,
+  });
+  const rowActions = useMemo<AnnotationRowActions>(
+    () => ({
+      reveal: (annotationId) => {
+        setOpenRowId(annotationId);
+        handlersRef.current.onRevealAnnotation(annotationId);
+      },
+      setBookmarked: (annotationId, bookmarked) =>
+        handlersRef.current.onSetBookmarked(annotationId, bookmarked),
+      setComment: (annotationId, comment) =>
+        handlersRef.current.onSetComment(annotationId, comment),
+    }),
+    [handlersRef],
+  );
 
   return (
     <div className="annotations-panel">
@@ -94,7 +117,7 @@ export function AnnotationsPanel({
             <Star
               className="annotations-star-icon"
               fill={filter.bookmarkedOnly ? "currentColor" : "none"}
-              size={15}
+              size={16}
             />
           </button>
           {/* Not until every page has been read, or a copy of "all" would silently miss some. */}
@@ -106,7 +129,7 @@ export function AnnotationsPanel({
             title="Copy as Markdown"
             type="button"
           >
-            <Copy size={15} />
+            <Copy size={16} />
           </button>
         </div>
       ) : null}
@@ -123,15 +146,13 @@ export function AnnotationsPanel({
         <ul aria-label="Annotations" className="annotations-list stack xs">
           {visibleRows.map((row) => (
             <AnnotationRow
+              actions={rowActions}
               key={row.id}
-              onReveal={() => {
-                setOpenRowId(row.id);
-                onRevealAnnotation(row.id);
-              }}
-              onSetBookmarked={(bookmarked) =>
-                onSetBookmarked(row.id, bookmarked)
+              focusCommentKey={
+                commentFocusRequest?.annotationId === row.id
+                  ? commentFocusRequest.key
+                  : null
               }
-              onSetComment={(comment) => onSetComment(row.id, comment)}
               readOnly={readOnly}
               row={row}
               selected={row.id === openId}
@@ -143,22 +164,48 @@ export function AnnotationsPanel({
   );
 }
 
-function AnnotationRow({
-  onReveal,
-  onSetBookmarked,
-  onSetComment,
-  readOnly,
-  row,
-  selected,
-}: {
-  onReveal: () => void;
-  onSetBookmarked: (bookmarked: boolean) => void;
-  onSetComment: (comment: string) => void;
+type AnnotationRowActions = {
+  reveal: (annotationId: string) => void;
+  setBookmarked: (annotationId: string, bookmarked: boolean) => void;
+  setComment: (annotationId: string, comment: string) => void;
+};
+
+type AnnotationRowProps = {
+  actions: AnnotationRowActions;
+  focusCommentKey: number | null;
   readOnly: boolean;
   row: AnnotationListRow;
   selected: boolean;
-}) {
+};
+
+/* The list rebuilds its rows as new objects on every change, so a row is compared field by field. */
+function areAnnotationRowPropsEqual(
+  previous: AnnotationRowProps,
+  next: AnnotationRowProps,
+) {
+  return (
+    previous.actions === next.actions &&
+    previous.focusCommentKey === next.focusCommentKey &&
+    previous.readOnly === next.readOnly &&
+    previous.selected === next.selected &&
+    (Object.keys(next.row) as (keyof AnnotationListRow)[]).every(
+      (key) => previous.row[key] === next.row[key],
+    )
+  );
+}
+
+const AnnotationRow = memo(function AnnotationRow({
+  actions,
+  focusCommentKey,
+  readOnly,
+  row,
+  selected,
+}: AnnotationRowProps) {
   const itemRef = useRef<HTMLLIElement>(null);
+  const onReveal = () => actions.reveal(row.id);
+  const onSetBookmarked = (bookmarked: boolean) =>
+    actions.setBookmarked(row.id, bookmarked);
+  const onSetComment = (comment: string) => actions.setComment(row.id, comment);
 
   // Selecting a mark on the page brings its row into view here.
   useEffect(() => {
@@ -218,6 +265,7 @@ function AnnotationRow({
         <CommentEditor
           annotation={row.annotation}
           comment={row.comment}
+          focusKey={focusCommentKey}
           onSetComment={onSetComment}
         />
       ) : row.commentable && row.comment ? (
@@ -225,20 +273,30 @@ function AnnotationRow({
       ) : null}
     </li>
   );
-}
+}, areAnnotationRowPropsEqual);
 
 /** Uncontrolled while focused, so a keystroke is not a round trip through the core's annotation state; committed on blur and on every pause. */
 function CommentEditor({
   annotation,
   comment,
+  focusKey,
   onSetComment,
 }: {
   annotation: PdfAnnotation;
   comment: string;
+  focusKey: number | null;
   onSetComment: (comment: string) => void;
 }) {
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const commitTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    const field = inputRef.current;
+    if (focusKey !== null && field) {
+      field.focus();
+      field.setSelectionRange(field.value.length, field.value.length);
+    }
+  }, [focusKey]);
 
   useEffect(() => {
     const field = inputRef.current;

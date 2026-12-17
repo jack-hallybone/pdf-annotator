@@ -85,8 +85,6 @@ function visiblePageBounds(
   const pageRect = pageElement.getBoundingClientRect();
   const scaleX = viewport.width / Math.max(1, pageRect.width);
   const scaleY = viewport.height / Math.max(1, pageRect.height);
-  const maxRight = Math.max(margin, viewport.width - margin);
-  const maxBottom = Math.max(margin, viewport.height - margin);
   const hostRect = pageElement
     .closest(".pdfdocumenteditor")
     ?.getBoundingClientRect() ?? {
@@ -95,35 +93,14 @@ function visiblePageBounds(
     right: window.innerWidth,
     top: 0,
   };
-  let left = clamp(
-    (hostRect.left - pageRect.left) * scaleX + margin,
-    margin,
-    maxRight,
-  );
-  let right = clamp(
-    (hostRect.right - pageRect.left) * scaleX - margin,
-    margin,
-    maxRight,
-  );
-  let top = clamp(
-    (hostRect.top - pageRect.top) * scaleY + margin,
-    margin,
-    maxBottom,
-  );
-  let bottom = clamp(
-    (hostRect.bottom - pageRect.top) * scaleY - margin,
-    margin,
-    maxBottom,
-  );
+  // The part of the view the page sits in, in the page's own coordinates, and deliberately not cut down to the page: a selection near a page's edge can have less of its page on screen than the toolbar is tall, and a toolbar kept inside the page then ran off its bottom, half hidden under the next page. The page lets an open toolbar overflow it (styles.css) instead.
+  const left = (hostRect.left - pageRect.left) * scaleX + margin;
+  const right = (hostRect.right - pageRect.left) * scaleX - margin;
+  const top = (hostRect.top - pageRect.top) * scaleY + margin;
+  const bottom = (hostRect.bottom - pageRect.top) * scaleY - margin;
 
-  if (right <= left) {
-    left = margin;
-    right = maxRight;
-  }
-
-  if (bottom <= top) {
-    top = margin;
-    bottom = maxBottom;
+  if (right <= left || bottom <= top) {
+    return fullPageBounds(viewport);
   }
 
   return { bottom, left, right, top };

@@ -18,6 +18,7 @@ import {
   PDFPageView as PdfJsPageView,
 } from "pdfjs-dist/legacy/web/pdf_viewer.mjs";
 import type {
+  ImageStampAnnotation,
   PdfAnnotation,
   PageDisplaySize,
   PageRenderPriority,
@@ -36,7 +37,9 @@ import { getDisplayAnnotations } from "./annotationImport";
 import type { PageFindMatches } from "./documentFind";
 import { showFindHighlights } from "./findHighlights";
 import {
+  notePageRenderPriorityChange,
   promotePendingPageTasks,
+  runInPageRenderSlot,
   schedulePromotableTask,
   type PendingPageTask,
 } from "./pageRenderScheduling";
@@ -62,10 +65,21 @@ import {
   clearDisplayCanvas,
   drawInkCanvasAnnotation,
   inkCanvasPixelRatio,
+  releaseDisplayCanvas,
   renderInkCanvasLayer,
   renderTextHighlightCanvas,
 } from "./inkRendering";
-import { pdfRectToViewportRect, viewportRectToPdfRect } from "./pdfGeometry";
+import {
+  pdfRectToViewportRect,
+  viewportPointToPdfPoint,
+  viewportRectToPdfRect,
+} from "./pdfGeometry";
+import { annotationBounds } from "./annotationGeometry";
+import { toolTakesHoldOf } from "./toolHold";
+import {
+  sweepRangeOnPage,
+  type TextHighlightSweep,
+} from "./textHighlightSweep";
 import {
   clientPointToViewportPoint,
   displaySizeFromElement,
@@ -122,10 +136,24 @@ import {
 import { LassoShape } from "./components/AnnotationPrimitives";
 import {
   AnnotationShape,
+  ImageCropOverlay,
   ImageStampSelectionOverlay,
   SelectionToolbar,
 } from "./components/PageAnnotationOverlays";
-import type { ImageStampResizeHandle } from "./components/PageAnnotationOverlays";
+import type {
+  ImageCropDrag,
+  ImageStampResizeHandle,
+} from "./components/PageAnnotationOverlays";
+import { ImageContextMenu } from "./components/ImageContextMenu";
+import { cropFromHandle, imageCrop, withImageCrop } from "./imageCrop";
+import {
+  formatByteSize,
+  reduceImageResolution,
+  removeCroppedArea,
+  type ReencodedImage,
+} from "./imageReencode";
+import { pdfUnitsToMillimetres } from "./pdfUnits";
+import { unrotatePointForAnnotation } from "./annotationGeometry";
 import { FREE_TEXT_LINE_HEIGHT } from "./freeTextLayout";
 import { useDraftInk } from "./useDraftInk";
 import { useEraserGesture } from "./useEraserGesture";
@@ -179,6 +207,10 @@ type PdfPageViewProps = {
   annotations: PdfAnnotation[];
   selectedAnnotationIds: string[];
   focusedAnnotationId: string | null;
+  // An annotation on this page just opened from a list, marked for a moment (see ANNOTATION_FLASH_MS).
+  flashedAnnotationId?: string | null;
+  // The selection toolbar's Comment button; absent, no button.
+  onRequestComment?: (annotationId: string) => void;
   // This page's matches for the find bar, and which of them is the current match, if it is on this page.
   findMatches: PageFindMatches | null;
   findCurrentMatch: number | null;
@@ -197,6 +229,22 @@ type PdfPageViewProps = {
   onExternalLinkRequest: (url: string) => void;
   // Highlights the text selection on every page it covers, this one included.
   onHighlightTextSelection: () => void;
+  // A highlight-tool drag begun on this page that carries on over another is handed to these: the first answers whether the pointer now reaches another page, the second ends the drag and answers whether it did.
+  onTextHighlightSweep?: (
+    anchorPage: number,
+    anchorIndex: number,
+    clientX: number,
+    clientY: number,
+  ) => boolean;
+  onCommitTextHighlightSweep?: (
+    anchorPage: number,
+    anchorIndex: number,
+    clientX: number,
+    clientY: number,
+  ) => boolean;
+  onCancelTextHighlightSweep?: () => void;
+  // The cross-page highlight drag this page is part of, if any, to show its share of it.
+  textHighlightSweep?: TextHighlightSweep | null;
   onMoveAnnotationsToPage: (options: {
     annotationIds: string[];
     clientX: number;
@@ -250,6 +298,8 @@ function PdfPageViewComponent({
   annotations,
   selectedAnnotationIds,
   focusedAnnotationId,
+  flashedAnnotationId = null,
+  onRequestComment,
   findMatches,
   findCurrentMatch,
   showAnnotations,
@@ -263,6 +313,10 @@ function PdfPageViewComponent({
   onEnsureAnnotationsVisible,
   onExternalLinkRequest,
   onHighlightTextSelection,
+  onTextHighlightSweep,
+  onCommitTextHighlightSweep,
+  onCancelTextHighlightSweep,
+  textHighlightSweep = null,
   onMoveAnnotationsToPage,
   onNavigateDestination,
   onNavigatePage,
@@ -306,6 +360,17 @@ function PdfPageViewComponent({
     useState<FreeTextResizeHandle | null>(null);
   const [imageStampResizeHandle, setImageStampResizeHandle] =
     useState<ImageStampResizeHandle | null>(null);
+  // The image on this page being cropped, if any, and the crop handle being dragged.
+  const [croppingImageId, setCroppingImageId] = useState<string | null>(null);
+  const [imageCropDrag, setImageCropDrag] = useState<ImageCropDrag | null>(
+    null,
+  );
+  // An image's right-click menu, at a point within the page in CSS pixels.
+  const [imageMenu, setImageMenu] = useState<{
+    annotationId: string;
+    x: number;
+    y: number;
+  } | null>(null);
   const [dragHandle, setDragHandle] = useState<{
     anchorIndex: number | null;
     annotationId: string;
@@ -343,6 +408,10 @@ function PdfPageViewComponent({
   const cancelActiveGestureRef = useRenderLatestRef(cancelActiveGesture);
   const renderPriorityRef = useRenderLatestRef(renderPriority);
   const renderKey = `${page.pageNumber}:${scale}`;
+  /* A page render that has started and not finished. Scrolled out to idle meanwhile, it is abandoned (renderAttempt) and waits until the page comes back near: a fast scroll through a long document otherwise rendered every page it passed, one after another, before the page it stopped on. */
+  const renderInFlightRef = useRef(false);
+  const renderAbandonedRef = useRef(false);
+  const [renderAttempt, setRenderAttempt] = useState(0);
   const [displaySize, setDisplaySize] = useState(() =>
     viewportDisplaySize(viewport),
   );
@@ -369,6 +438,23 @@ function PdfPageViewComponent({
     () => new Set(selectedAnnotationIds),
     [selectedAnnotationIds],
   );
+  const flashRect = useMemo(() => {
+    const flashed = flashedAnnotationId
+      ? annotations.find((annotation) => annotation.id === flashedAnnotationId)
+      : undefined;
+    if (!flashed) {
+      return null;
+    }
+    const rect = pdfRectToViewportRect(annotationBounds(flashed), viewport);
+    // A little room around the mark, in the page's own percentages so it needs no re-layout at another zoom.
+    const pad = 4;
+    return {
+      left: `${((rect.x - pad) / viewport.width) * 100}%`,
+      top: `${((rect.y - pad) / viewport.height) * 100}%`,
+      width: `${((rect.width + pad * 2) / viewport.width) * 100}%`,
+      height: `${((rect.height + pad * 2) / viewport.height) * 100}%`,
+    };
+  }, [annotations, flashedAnnotationId, viewport]);
   const selectedPageAnnotations = useMemo(() => {
     if (readOnly) {
       return [];
@@ -421,6 +507,9 @@ function PdfPageViewComponent({
   const shouldMountInteractionOverlay =
     showAnnotations || overlayCapturesPointer;
   const showSynchronizedAnnotations = showAnnotations && baseLayerReady;
+  /* The ink and highlight canvases are full-page bitmaps, redrawn from the annotations in milliseconds, so a page out of reach (see pageRenderPriority) gives them up until it comes back: kept for every rendered page, a document with annotations on every page held hundreds of megabytes of them, and scrolling slowed to a crawl compositing them. */
+  const paintAnnotationCanvases =
+    showSynchronizedAnnotations && renderPriority !== "idle";
   const pageStyle = {
     width: displaySize.width,
     height: displaySize.height,
@@ -493,6 +582,7 @@ function PdfPageViewComponent({
     let spinnerTimer: number | null = null;
     let canvasRevealed = false;
     let started = false;
+    let leaveRenderSlot: () => void = () => undefined;
     const pageElement = pageRef.current;
     const baseLayer = baseLayerRef.current;
 
@@ -682,12 +772,30 @@ function PdfPageViewComponent({
 
     const cancelScheduledRender = schedulePromotableTask(
       pendingPageTasksRef.current,
-      renderPriorityRef.current,
-      renderPdfPageView,
+      renderAbandonedRef.current && renderPriorityRef.current === "idle"
+        ? "whenNear"
+        : renderPriorityRef.current,
+      () => {
+        renderInFlightRef.current = true;
+        leaveRenderSlot = runInPageRenderSlot(
+          () => renderPriorityRef.current,
+          async () => {
+            try {
+              await renderPdfPageView();
+            } finally {
+              if (!cancelled) {
+                renderInFlightRef.current = false;
+              }
+            }
+          },
+        );
+      },
     );
 
     return () => {
       cancelled = true;
+      renderInFlightRef.current = false;
+      leaveRenderSlot();
       if (spinnerTimer !== null) {
         window.clearTimeout(spinnerTimer);
       }
@@ -712,6 +820,7 @@ function PdfPageViewComponent({
     page,
     pageIndex,
     paintFindHighlights,
+    renderAttempt,
     renderKey,
     renderPriorityRef,
     scale,
@@ -725,10 +834,17 @@ function PdfPageViewComponent({
 
   /* The only effect allowed to depend on `renderPriority` directly - elsewhere read `renderPriorityRef`, or the effect re-runs on every priority change and blanks the canvas mid-scroll. What it's allowed to do: start work this page has queued but not begun. */
   useEffect(() => {
+    notePageRenderPriorityChange();
     if (renderPriority === "idle") {
+      // Nothing is on the canvas yet, so starting over blanks nothing.
+      if (renderInFlightRef.current) {
+        renderAbandonedRef.current = true;
+        setRenderAttempt((attempt) => attempt + 1);
+      }
       return;
     }
 
+    renderAbandonedRef.current = false;
     promotePendingPageTasks(pendingPageTasksRef.current);
   }, [renderPriority]);
 
@@ -1058,8 +1174,10 @@ function PdfPageViewComponent({
 
   useLayoutEffect(() => {
     const canvases = [highlightInkCanvasRef.current, inkCanvasRef.current];
-    if (!showSynchronizedAnnotations) {
-      canvases.forEach(clearDisplayCanvas);
+    if (!paintAnnotationCanvases) {
+      canvases.forEach(
+        showSynchronizedAnnotations ? releaseDisplayCanvas : clearDisplayCanvas,
+      );
       inkCanvasRenderStateRef.current = null;
       return;
     }
@@ -1126,6 +1244,7 @@ function PdfPageViewComponent({
   }, [
     canvasInkAnnotations,
     displaySize,
+    paintAnnotationCanvases,
     scale,
     showSynchronizedAnnotations,
     viewport,
@@ -1333,7 +1452,12 @@ function PdfPageViewComponent({
       !isTextLayerTarget(event.target)
     ) {
       const point = eventToPdfPointFromElement(event, viewport);
-      const hitAnnotation = eraser.findCanvasBackedInkAnnotationAtPoint(point);
+      const inkUnderPress = eraser.findCanvasBackedInkAnnotationAtPoint(point);
+      // The highlight tool takes hold of a freehand highlight but highlights straight over a pen stroke (toolTakesHoldOf).
+      const hitAnnotation =
+        inkUnderPress && toolTakesHoldOf(tool, inkUnderPress)
+          ? inkUnderPress
+          : null;
       if (hitAnnotation) {
         event.preventDefault();
         onActivate(pageIndex);
@@ -1418,6 +1542,16 @@ function PdfPageViewComponent({
     // Gated on the draft state itself, not the live `tool`: once a pointer is captured this handler keeps receiving its move and up events even if the tool changes mid-gesture.
     if (draftTextHighlight) {
       event.preventDefault();
+      if (
+        onTextHighlightSweep?.(
+          pageIndex,
+          draftTextHighlight.startIndex,
+          event.clientX,
+          event.clientY,
+        )
+      ) {
+        return;
+      }
       const segment = nearestTextSegmentFromPointerEventWithGeometry(
         event,
         getActiveTextGeometry(),
@@ -1443,21 +1577,11 @@ function PdfPageViewComponent({
   }
 
   function getActiveTextGeometry() {
-    if (!activeTextGeometryRef.current) {
-      const textRects = getTextLayerRects(
-        textLayerRef.current,
-        pageRef.current,
-        viewport,
-      );
-      activeTextGeometryRef.current = {
-        hitRects: textRects.map((textRect) => ({
-          ...textRect,
-          viewportRect: pdfRectToViewportRect(textRect.rect, viewport),
-        })),
-        textRects,
-      };
-    }
-
+    activeTextGeometryRef.current ??= measureTextGeometry(
+      textLayerRef.current,
+      pageRef.current,
+      viewport,
+    );
     return activeTextGeometryRef.current;
   }
 
@@ -1540,6 +1664,18 @@ function PdfPageViewComponent({
     // Gated on the draft state itself, not the live `tool` - see the matching comment in handlePagePointerMove above.
     if (draftTextHighlight) {
       releasePointer(event, event.pointerId);
+      if (
+        onCommitTextHighlightSweep?.(
+          pageIndex,
+          draftTextHighlight.startIndex,
+          event.clientX,
+          event.clientY,
+        )
+      ) {
+        setDraftTextHighlight(null);
+        activeTextGeometryRef.current = null;
+        return;
+      }
       const geometry = getActiveTextGeometry();
       const endSegment = nearestTextSegmentFromPointerEventWithGeometry(
         event,
@@ -1665,6 +1801,39 @@ function PdfPageViewComponent({
       return;
     }
 
+    if (imageCropDrag) {
+      const point = eventToPdfPoint(event, viewport);
+      onUpdateAnnotation(
+        imageCropDrag.annotationId,
+        (annotation) => {
+          if (annotation.kind !== "imageStamp") {
+            return annotation;
+          }
+          const { full } = imageCropDrag;
+          const local = unrotatePointForAnnotation(
+            point,
+            full,
+            annotation.rotation ?? 0,
+          );
+          const fraction = {
+            x: (local.x - full.x1) / Math.max(full.x2 - full.x1, 1e-6),
+            y: (full.y2 - local.y) / Math.max(full.y2 - full.y1, 1e-6),
+          };
+          return withImageCrop(
+            annotation,
+            cropFromHandle(
+              imageCrop(annotation),
+              imageCropDrag.handle,
+              fraction,
+            ),
+            full,
+          );
+        },
+        { recordUndo: false },
+      );
+      return;
+    }
+
     if (imageStampResizeHandle) {
       const point = eventToPdfPoint(event, viewport);
       onUpdateAnnotation(
@@ -1726,6 +1895,10 @@ function PdfPageViewComponent({
       setImageStampResizeHandle(null);
     }
 
+    if (imageCropDrag?.pointerId === event.pointerId) {
+      setImageCropDrag(null);
+    }
+
     if (dragHandle?.pointerId === event.pointerId) {
       setDragHandle(null);
       activeTextGeometryRef.current = null;
@@ -1742,6 +1915,7 @@ function PdfPageViewComponent({
     if (draftTextHighlight) {
       setDraftTextHighlight(null);
       activeTextGeometryRef.current = null;
+      onCancelTextHighlightSweep?.();
     }
 
     if (draftInk.current()) {
@@ -1751,6 +1925,9 @@ function PdfPageViewComponent({
 
   // Escape-key counterpart to handlePointerCancel above: the same cleanup, but unconditional (Escape carries no pointerId) and treating an in-progress annotation move as finished in place rather than abandoned.
   function cancelActiveGesture() {
+    setImageMenu(null);
+    setCroppingImageId(null);
+
     const activeDragSelection = dragSelectionRef.current;
     if (activeDragSelection) {
       dragSelectionRef.current = null;
@@ -1763,6 +1940,10 @@ function PdfPageViewComponent({
 
     if (imageStampResizeHandle) {
       setImageStampResizeHandle(null);
+    }
+
+    if (imageCropDrag) {
+      setImageCropDrag(null);
     }
 
     if (dragHandle) {
@@ -1781,6 +1962,7 @@ function PdfPageViewComponent({
     if (draftTextHighlight) {
       setDraftTextHighlight(null);
       activeTextGeometryRef.current = null;
+      onCancelTextHighlightSweep?.();
     }
 
     if (draftInk.current()) {
@@ -1811,6 +1993,12 @@ function PdfPageViewComponent({
     if (imageStampResizeHandle) {
       releasePointer(event, imageStampResizeHandle.pointerId);
       setImageStampResizeHandle(null);
+      return;
+    }
+
+    if (imageCropDrag) {
+      releasePointer(event, imageCropDrag.pointerId);
+      setImageCropDrag(null);
       return;
     }
 
@@ -2135,23 +2323,49 @@ function PdfPageViewComponent({
     onHighlightTextSelection();
   }
 
-  const draftTextHighlightRects = useMemo(
-    () =>
-      draftTextHighlight
+  const draftTextHighlightRects = useMemo(() => {
+    // While a drag reaches over other pages, each covered page, this one included, shows its own share of it.
+    if (textHighlightSweep) {
+      activeTextGeometryRef.current ??= measureTextGeometry(
+        textLayerRef.current,
+        pageRef.current,
+        viewport,
+      );
+      const textRects = activeTextGeometryRef.current.textRects;
+      const range = sweepRangeOnPage(
+        textHighlightSweep,
+        pageIndex,
+        textRects.length,
+      );
+      return range
         ? textLayerSegmentsToHighlightRects(
-            textLayerSegmentsInRange(
-              activeTextGeometryRef.current?.textRects ?? [],
-              draftTextHighlight.startIndex,
-              draftTextHighlight.currentIndex,
-            ),
+            textLayerSegmentsInRange(textRects, range.start, range.end),
           )
-        : [],
-    [draftTextHighlight],
-  );
+        : [];
+    }
+    return draftTextHighlight
+      ? textLayerSegmentsToHighlightRects(
+          textLayerSegmentsInRange(
+            activeTextGeometryRef.current?.textRects ?? [],
+            draftTextHighlight.startIndex,
+            draftTextHighlight.currentIndex,
+          ),
+        )
+      : [];
+  }, [draftTextHighlight, pageIndex, textHighlightSweep, viewport]);
+
+  // A page that only showed its share of another page's drag drops the geometry it measured for it once the drag ends, so the next drag measures afresh.
+  useEffect(() => {
+    if (!textHighlightSweep && !draftTextHighlight) {
+      activeTextGeometryRef.current = null;
+    }
+  }, [draftTextHighlight, textHighlightSweep]);
 
   useLayoutEffect(() => {
-    if (!showSynchronizedAnnotations) {
-      clearDisplayCanvas(textHighlightCanvasRef.current);
+    if (!paintAnnotationCanvases) {
+      (showSynchronizedAnnotations ? releaseDisplayCanvas : clearDisplayCanvas)(
+        textHighlightCanvasRef.current,
+      );
       return;
     }
 
@@ -2173,6 +2387,7 @@ function PdfPageViewComponent({
     annotations,
     displaySize,
     draftTextHighlightRects,
+    paintAnnotationCanvases,
     showSynchronizedAnnotations,
     toolSettings.highlightColor,
     toolSettings.highlightOpacity,
@@ -2205,6 +2420,92 @@ function PdfPageViewComponent({
     setTextSelectionHighlightAction(null);
   }
 
+  // Cropping ends when the image is no longer the one thing selected, as the toolbar it is driven from has gone.
+  const croppingStillSelected =
+    croppingImageId !== null &&
+    selectedPageAnnotations.length === 1 &&
+    selectedPageAnnotations[0].id === croppingImageId;
+  useEffect(() => {
+    if (croppingImageId !== null && !croppingStillSelected) {
+      setCroppingImageId(null);
+    }
+  }, [croppingImageId, croppingStillSelected]);
+
+  function toggleCrop(annotationId: string) {
+    setCroppingImageId((current) =>
+      current === annotationId ? null : annotationId,
+    );
+  }
+
+  // The topmost image under the pointer gets its own menu; anywhere else keeps the page's behaviour (no menu).
+  function handlePageContextMenu(event: React.MouseEvent<HTMLDivElement>) {
+    if (readOnly || !showSynchronizedAnnotations) {
+      return;
+    }
+    const bounds = event.currentTarget.getBoundingClientRect();
+    const x = event.clientX - bounds.left;
+    const y = event.clientY - bounds.top;
+    const point = viewportPointToPdfPoint(
+      (x / bounds.width) * viewport.width,
+      (y / bounds.height) * viewport.height,
+      viewport,
+    );
+    const image = [...imageDisplayAnnotations].reverse().find((annotation) => {
+      const box = annotationBounds(annotation);
+      return (
+        point.x >= Math.min(box.x1, box.x2) &&
+        point.x <= Math.max(box.x1, box.x2) &&
+        point.y >= Math.min(box.y1, box.y2) &&
+        point.y <= Math.max(box.y1, box.y2)
+      );
+    });
+    if (!image) {
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    handleAnnotationSelect(image.id);
+    setImageMenu({ annotationId: image.id, x, y });
+  }
+
+  const menuImage = imageMenu
+    ? annotations.find(
+        (annotation): annotation is ImageStampAnnotation =>
+          annotation.id === imageMenu.annotationId &&
+          annotation.kind === "imageStamp",
+      )
+    : undefined;
+
+  // Runs a tool that re-encodes the image, then puts the result in as one undoable step, unless the image changed meanwhile.
+  async function reencodeImage(
+    image: ImageStampAnnotation,
+    run: () => Promise<ReencodedImage | null>,
+    unchangedMessage: string,
+  ) {
+    try {
+      const result = await run();
+      if (!result) {
+        onNoticeRef.current?.(unchangedMessage);
+        return;
+      }
+      onUpdateAnnotation(image.id, (current) =>
+        current.kind === "imageStamp" && current.imageData === image.imageData
+          ? {
+              ...result.annotation,
+              rect: current.rect,
+              rotation: current.rotation,
+            }
+          : current,
+      );
+      onNoticeRef.current?.(
+        `Image is now ${formatByteSize(result.bytesAfter)} (was ${formatByteSize(result.bytesBefore)}).`,
+        { tone: "success" },
+      );
+    } catch {
+      onNoticeRef.current?.("Could not change the image.", { tone: "danger" });
+    }
+  }
+
   return (
     <article
       aria-current={active ? "page" : undefined}
@@ -2223,6 +2524,7 @@ function PdfPageViewComponent({
         onPointerCancel={handlePointerCancel}
         onLostPointerCapture={handlePointerCancel}
         onMouseUp={handleMouseUp}
+        onContextMenu={handlePageContextMenu}
       >
         <div className="pdfdocumenteditor-fill">
           <div
@@ -2301,6 +2603,14 @@ function PdfPageViewComponent({
             className="pdfdocumenteditor-ink-canvas-layer pdfdocumenteditor-fill"
             ref={eraser.eraserCanvasRef}
           />
+          {flashRect ? (
+            <div
+              aria-hidden="true"
+              className="pdfdocumenteditor-annotation-flash"
+              key={flashedAnnotationId}
+              style={flashRect}
+            />
+          ) : null}
           {shouldMountInteractionOverlay ? (
             <svg
               className="pdfdocumenteditor-interaction-layer pdfdocumenteditor-fill"
@@ -2361,31 +2671,62 @@ function PdfPageViewComponent({
               {showSynchronizedAnnotations
                 ? selectedPageAnnotations
                     .filter((annotation) => annotation.kind === "imageStamp")
-                    .map((annotation) => (
-                      <ImageStampSelectionOverlay
-                        annotation={annotation}
-                        key={`image-selection-${annotation.id}`}
-                        onBeginDrag={(event, handle) => {
-                          event.stopPropagation();
-                          onBeginAnnotationEdit({ finishOnPointerUp: true });
-                          event.currentTarget.setPointerCapture(
-                            event.pointerId,
-                          );
-                          setImageStampResizeHandle({
-                            annotationId: annotation.id,
-                            handle,
-                            pointerId: event.pointerId,
-                          });
-                        }}
-                        viewport={viewport}
-                      />
-                    ))
+                    .map((annotation) =>
+                      annotation.id === croppingImageId ? (
+                        <ImageCropOverlay
+                          annotation={annotation}
+                          key={`image-crop-${annotation.id}`}
+                          onBeginDrag={(event, handle, full) => {
+                            event.stopPropagation();
+                            onBeginAnnotationEdit({ finishOnPointerUp: true });
+                            event.currentTarget.setPointerCapture(
+                              event.pointerId,
+                            );
+                            setImageCropDrag({
+                              annotationId: annotation.id,
+                              full,
+                              handle,
+                              pointerId: event.pointerId,
+                            });
+                          }}
+                          viewport={viewport}
+                        />
+                      ) : (
+                        <ImageStampSelectionOverlay
+                          annotation={annotation}
+                          key={`image-selection-${annotation.id}`}
+                          onBeginDrag={(event, handle) => {
+                            event.stopPropagation();
+                            onBeginAnnotationEdit({ finishOnPointerUp: true });
+                            event.currentTarget.setPointerCapture(
+                              event.pointerId,
+                            );
+                            setImageStampResizeHandle({
+                              annotationId: annotation.id,
+                              handle,
+                              pointerId: event.pointerId,
+                            });
+                          }}
+                          viewport={viewport}
+                        />
+                      ),
+                    )
                 : null}
               {!readOnly &&
               showSynchronizedAnnotations &&
               selectedPageAnnotations.length > 0 ? (
                 <SelectionToolbar
                   annotations={selectedPageAnnotations}
+                  cropping={
+                    selectedPageAnnotations.length === 1 &&
+                    selectedPageAnnotations[0].id === croppingImageId
+                  }
+                  onToggleCrop={() => {
+                    const only = selectedPageAnnotations[0];
+                    if (only) {
+                      toggleCrop(only.id);
+                    }
+                  }}
                   onBeginEdit={onBeginAnnotationEdit}
                   onDelete={() =>
                     onDeleteAnnotations(
@@ -2396,6 +2737,7 @@ function PdfPageViewComponent({
                   }
                   onClose={() => onSelectAnnotations([])}
                   onCopyText={copySelectedHighlightText}
+                  onRequestComment={onRequestComment}
                   onUpdate={(updater) => {
                     onUpdateAnnotations(
                       selectedPageAnnotations.map(
@@ -2413,6 +2755,41 @@ function PdfPageViewComponent({
                 <LassoShape points={lassoPath} viewport={viewport} />
               ) : null}
             </svg>
+          ) : null}
+          {imageMenu && menuImage && !readOnly ? (
+            <ImageContextMenu
+              annotation={menuImage}
+              cropping={croppingImageId === menuImage.id}
+              onClose={() => setImageMenu(null)}
+              onReduceResolution={(dpi) =>
+                void reencodeImage(
+                  menuImage,
+                  () =>
+                    reduceImageResolution(
+                      menuImage,
+                      dpi,
+                      pdfUnitsToMillimetres(
+                        Math.abs(menuImage.rect.x2 - menuImage.rect.x1),
+                        viewport,
+                      ),
+                    ),
+                  `The image is already at ${dpi} dpi or less at this size.`,
+                )
+              }
+              onRemoveCroppedArea={() =>
+                void reencodeImage(
+                  menuImage,
+                  () => removeCroppedArea(menuImage),
+                  "The image has no cropped area to remove.",
+                )
+              }
+              onToggleCrop={() => toggleCrop(menuImage.id)}
+              position={{ x: imageMenu.x, y: imageMenu.y }}
+              visibleWidthMm={pdfUnitsToMillimetres(
+                Math.abs(menuImage.rect.x2 - menuImage.rect.x1),
+                viewport,
+              )}
+            />
           ) : null}
           {!readOnly && textSelectionHighlightAction ? (
             <button
@@ -2447,6 +2824,21 @@ function PdfPageViewComponent({
 
 export const PdfPageView = memo(PdfPageViewComponent, arePdfPageViewPropsEqual);
 
+function measureTextGeometry(
+  textLayer: HTMLElement | null,
+  pageElement: HTMLElement | null,
+  viewport: PageViewport,
+): ActiveTextGeometry {
+  const textRects = getTextLayerRects(textLayer, pageElement, viewport);
+  return {
+    hitRects: textRects.map((textRect) => ({
+      ...textRect,
+      viewportRect: pdfRectToViewportRect(textRect.rect, viewport),
+    })),
+    textRects,
+  };
+}
+
 /* The memo contract, in one rule: every data prop must be compared here, and every callback prop must not be. */
 function arePdfPageViewPropsEqual(
   previous: PdfPageViewProps,
@@ -2458,6 +2850,9 @@ function arePdfPageViewPropsEqual(
     previous.findCurrentMatch === next.findCurrentMatch &&
     previous.findMatches === next.findMatches &&
     previous.focusedAnnotationId === next.focusedAnnotationId &&
+    previous.flashedAnnotationId === next.flashedAnnotationId &&
+    previous.textHighlightSweep === next.textHighlightSweep &&
+    Boolean(previous.onRequestComment) === Boolean(next.onRequestComment) &&
     previous.page === next.page &&
     previous.pageCount === next.pageCount &&
     previous.pageIndex === next.pageIndex &&

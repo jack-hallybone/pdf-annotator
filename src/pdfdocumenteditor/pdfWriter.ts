@@ -42,6 +42,12 @@ import {
 import type { PdfPageMapping } from "./pageIdentity";
 import { ANNOTATION_BOOKMARK_KEY } from "./annotationBookmarkKey";
 import {
+  IMAGE_CROP_KEY,
+  NO_CROP,
+  isCropped,
+  visibleFraction,
+} from "./imageCrop";
+import {
   loadEditablePdf,
   pageNodeAnnots,
   saveEditedPdf,
@@ -51,7 +57,13 @@ import {
   strippedDocumentText,
   strippedLiveText,
 } from "./untrustedText";
-import type { InkAnnotation, PdfAnnotation, PdfPoint, PdfRect } from "./types";
+import type {
+  ImageCrop,
+  InkAnnotation,
+  PdfAnnotation,
+  PdfPoint,
+  PdfRect,
+} from "./types";
 
 const printFlag = 4;
 const MAX_ANNOTATION_ID_LENGTH = 512;
@@ -397,8 +409,14 @@ export async function writeAnnotatedPdf(
         continue;
       }
 
-      const image = await pdfDoc.embedPng(base64ToBytes(annotation.imageData));
+      const imageBytes = base64ToBytes(annotation.imageData);
+      // A JPEG goes in as its own bytes (DCTDecode), so nothing is lost to a re-encode.
+      const image =
+        annotation.mimeType === "image/jpeg"
+          ? await pdfDoc.embedJpg(imageBytes)
+          : await pdfDoc.embedPng(imageBytes);
       const imageRotation = annotation.rotation ?? 0;
+      const crop = isCropped(annotation.crop) ? annotation.crop : undefined;
       addAnnotation(
         page,
         {
@@ -410,6 +428,16 @@ export async function writeAnnotatedPdf(
           ...annotationBase(annotation.id),
           ...annotationCommentEntry(annotation.comment),
           ...annotationBookmarkEntry(annotation),
+          ...(crop
+            ? {
+                [IMAGE_CROP_KEY]: [
+                  crop.left,
+                  crop.top,
+                  crop.right,
+                  crop.bottom,
+                ].map(pdfCropFraction),
+              }
+            : {}),
           Name: "Image",
           AP: {
             N: imageStampAppearance(
@@ -417,11 +445,15 @@ export async function writeAnnotatedPdf(
               annotation.rect,
               image.ref,
               imageRotation,
+              crop,
             ),
           },
         },
         takeUpdateTarget(),
-        clearedAnnotationKeys(annotation, annotation.comment),
+        [
+          ...clearedAnnotationKeys(annotation, annotation.comment),
+          ...(crop ? [] : [IMAGE_CROP_KEY]),
+        ],
       );
     }
   }
@@ -625,18 +657,30 @@ function stickyNoteAppearance(
   return registerAppearanceStream(page, content, { width, height });
 }
 
+// A crop is a clip to the box that shows, with the whole image drawn larger behind it, so every pixel stays in the file.
 function imageStampAppearance(
   page: PDFPage,
   rect: PdfRect,
   imageRef: PDFRef,
   rotation = 0,
+  crop?: ImageCrop,
 ) {
   const [x1, y1, x2, y2] = rectToArray(rect);
   const width = pdfCoordinate(x2 - x1);
   const height = pdfCoordinate(y2 - y1);
+  const visible = visibleFraction(crop ?? NO_CROP);
+  const fullWidth = width / visible.width;
+  const fullHeight = height / visible.height;
   const content = [
     "q",
-    `${pdfCoordinateNumber(width)} 0 0 ${pdfCoordinateNumber(height)} 0 0 cm`,
+    ...(crop
+      ? [
+          `0 0 ${pdfCoordinateNumber(width)} ${pdfCoordinateNumber(height)} re W n`,
+        ]
+      : []),
+    crop
+      ? `${pdfCoordinateNumber(fullWidth)} 0 0 ${pdfCoordinateNumber(fullHeight)} ${pdfCoordinateNumber(-crop.left * fullWidth)} ${pdfCoordinateNumber(-crop.bottom * fullHeight)} cm`
+      : `${pdfCoordinateNumber(width)} 0 0 ${pdfCoordinateNumber(height)} 0 0 cm`,
     "/Im0 Do",
     "Q",
   ].join("\n");
@@ -1982,6 +2026,11 @@ const preservedExistingAnnotationKeys = new Set(["CreationDate", "F", "NM"]);
 function annotationCommentEntry(comment: string) {
   const normalized = strippedDocumentText(comment);
   return normalized ? { Contents: pdfTextString(normalized) } : {};
+}
+
+// Six places: a ten-thousandth of a 12,000-pixel side is still more than a pixel.
+function pdfCropFraction(value: number) {
+  return Math.round(value * 1_000_000) / 1_000_000;
 }
 
 function annotationBookmarkEntry(annotation: PdfAnnotation) {

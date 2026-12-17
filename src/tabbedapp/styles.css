@@ -69,6 +69,20 @@
   width: min(30rem, calc(100vw - var(--theme-space-lg) * 2));
 }
 
+.page-size-dialog {
+  width: min(26rem, calc(100vw - var(--theme-space-lg) * 2));
+}
+
+.page-size-form {
+  display: grid;
+  gap: var(--theme-space-md);
+  grid-template-columns: 1fr 1fr;
+}
+
+.page-size-field-wide {
+  grid-column: 1 / -1;
+}
+
 .external-link-url {
   background: var(--theme-canvas);
   border: 1px solid var(--theme-border);
@@ -79,18 +93,6 @@
 }
 
 /* The box sits on the label's first line, and a long origin wraps rather than widening the dialog. */
-.external-link-always {
-  align-items: flex-start;
-  color: var(--theme-ink);
-  font-size: var(--theme-text-md);
-  line-height: 1.45;
-  overflow-wrap: anywhere;
-
-  & input {
-    margin-block-start: 0.2em;
-  }
-}
-
 .floating-frame {
   color: var(--theme-ink);
   padding: var(--theme-space-xs);
@@ -222,7 +224,7 @@
     width: auto;
   }
 
-  /* Beside the text, Edit a copy and Unlock original would squeeze it to a word or two a line, so here the read-only choices take a row of their own under it, centred as the text is. */
+  /* Beside the text, the read-only choice would squeeze it to a word or two a line, so here the read-only choices take a row of their own under it, centred as the text is. */
   .banner-actions.protected-pdf-actions {
     grid-column: 1 / -1;
     grid-row: auto;
@@ -472,6 +474,9 @@
   border: 1px solid var(--theme-border);
   border-radius: var(--theme-radius-sm);
   padding: var(--theme-space-xs);
+  /* A document can hold thousands: rows out of view are laid out and painted only once scrolled to, each keeping its last measured height meanwhile. */
+  content-visibility: auto;
+  contain-intrinsic-size: auto 56px;
 }
 
 .annotation-row-selected {
@@ -579,6 +584,82 @@
   margin-bottom: var(--theme-space-xs);
   padding: var(--theme-space-sm);
   width: 100%;
+}
+
+/* Adding pages or a PDF: a "+" in the gap below each thumbnail that shows while the gap is pointed at or the "+" focused, and one after the last thumbnail that always shows. The gap's own box lies in the thumbnail's bottom margin, so the sidebar's row heights, which its virtual scrolling counts on, do not change. */
+.page-insert {
+  position: relative;
+}
+
+.page-insert-gap {
+  display: grid;
+  height: var(--theme-space-md);
+  left: 0;
+  place-items: center;
+  position: absolute;
+  right: 0;
+  top: 100%;
+  z-index: 1;
+}
+
+.page-insert-plus {
+  background: var(--theme-surface);
+  border-radius: var(--theme-radius-pill);
+  box-shadow: var(--app-shadow-hairline);
+  height: var(--theme-control-xs);
+  opacity: 0;
+  transition: opacity var(--theme-duration-fast) var(--theme-ease);
+  width: var(--theme-control-xs);
+}
+
+.page-insert-gap::before {
+  border-top: 2px solid var(--theme-accent);
+  content: "";
+  left: var(--theme-space-sm);
+  opacity: 0;
+  position: absolute;
+  right: var(--theme-space-sm);
+  top: 50%;
+  transition: opacity var(--theme-duration-fast) var(--theme-ease);
+}
+
+.page-insert-gap:hover .page-insert-plus,
+.page-insert-gap:hover::before,
+.page-insert-open .page-insert-plus,
+.page-insert-open::before,
+.page-insert-plus:focus-visible {
+  opacity: 1;
+}
+
+/* Without a pointer that hovers there is nothing to reveal it, so it stays faintly in view. */
+@media (hover: none) {
+  .page-insert-plus {
+    opacity: 0.6;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .page-insert-plus,
+  .page-insert-gap::before {
+    transition: none;
+  }
+}
+
+.page-insert-menu {
+  left: 50%;
+  right: auto;
+  top: calc(100% + var(--theme-space-xs));
+  transform: translateX(-50%);
+}
+
+/* The last "+" sits at the foot of the list, so its menu opens upward, over the thumbnails, rather than past the end of the scroll area. */
+.page-insert-trailing .page-insert-menu {
+  bottom: calc(100% + var(--theme-space-xs));
+  top: auto;
+}
+
+.merge-pdf-button.page-insert-button {
+  gap: var(--theme-space-xs);
 }
 
 /* An 8px line with a 24px pointer target (WCAG 2.2 SC 2.5.8): the transparent border widens the target while `background-clip: padding-box` keeps the fill at 8px. */
@@ -1296,10 +1377,6 @@ body,
   justify-content: center;
   padding: var(--theme-space-lg);
   text-align: center;
-
-  & .row {
-    justify-content: center;
-  }
 }
 
 .tabbedapp-modal-surface {
@@ -1350,4 +1427,67 @@ body,
 
 .tabbedapp-rename-dialog {
   width: min(24rem, calc(100vw - var(--theme-space-lg) * 2));
+}
+
+/* Print's option, under the document actions it opens from. Like .zoom-popover, it takes back the pointer events its frame passes through. */
+/* Narrower than its neighbours but no smaller than the 24 px target, and drawn in to the print button it belongs to. */
+.print-options-button {
+  margin-inline-start: calc(var(--theme-space-xs) * -1);
+  min-width: 1.5rem;
+  width: 1.5rem;
+}
+
+.print-options-popover {
+  margin-top: var(--theme-space-sm);
+  pointer-events: auto;
+  position: absolute;
+  right: 0;
+  top: 100%;
+  width: max-content;
+}
+
+.print-option {
+  text-align: start;
+}
+
+/* Drawn rather than native, so the row around it can be the target. Filled with the accent when on, as the theme's own checkboxes are. */
+.print-option-box {
+  align-items: center;
+  border: 1px solid var(--theme-control-border);
+  border-radius: var(--theme-radius-sm);
+  display: inline-flex;
+  flex: none;
+  height: 1rem;
+  justify-content: center;
+  width: 1rem;
+}
+
+.print-option[aria-checked="true"] .print-option-box {
+  background: var(--theme-accent);
+  border-color: var(--theme-accent);
+  color: var(--theme-on-accent);
+}
+
+.print-option-text {
+  display: grid;
+}
+
+.print-option-hint {
+  color: var(--theme-ink-muted);
+  font-size: var(--theme-text-xs);
+  font-weight: normal;
+}
+
+/* A preview of the printed mark on paper, which is white in either scheme: the highlight's pale fill, and the underline the option adds. */
+.print-option-sample {
+  background:
+    linear-gradient(rgb(255 230 51 / 0.45), rgb(255 230 51 / 0.45)), #fff;
+  border-radius: 1px;
+  color: #1b1b1b;
+  margin-inline-start: auto;
+  padding: 0 0.2em;
+}
+
+.print-option-sample.underlined {
+  box-shadow: inset 0 -2px 0 rgb(89 80 18);
 }

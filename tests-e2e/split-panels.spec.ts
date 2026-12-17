@@ -87,6 +87,42 @@ test("the mirrored split's resizer is keyboard operable and reports its position
   await expect(resizer).toHaveAttribute("aria-valuenow", "80");
 });
 
+for (const item of ["Split Right", "Split Down"] as const) {
+  test(`shrinking the first pane of a mirrored ${item} keeps its floating controls clear of each other`, async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await openDocuments(page, [await blankPdf("only")]);
+    await splitFromTab(page, 0, item);
+
+    const resizer = page.locator(".pdfdocumenteditor-split-resizer");
+    await resizer.focus();
+    await page.keyboard.press("Home");
+
+    // The first pane gives way only down to the room its chrome needs, not to the usual 20%.
+    const percent = Number(await resizer.getAttribute("aria-valuenow"));
+    expect(percent).toBeGreaterThan(20);
+
+    const firstPane = page.locator(".pdfdocumenteditor-split > *").first();
+    const [pane, dock, zoom] = await Promise.all([
+      firstPane.boundingBox(),
+      firstPane.locator(".tool-dock").boundingBox(),
+      firstPane.locator(".zoom-controls").boundingBox(),
+    ]);
+    if (!pane || !dock || !zoom) {
+      throw new Error("missing the pane or its controls");
+    }
+    // The tool dock ends above the zoom controls, and both sit inside the pane.
+    expect(dock.y + dock.height).toBeLessThanOrEqual(zoom.y);
+    for (const box of [dock, zoom]) {
+      expect(box.x).toBeGreaterThanOrEqual(pane.x - 1);
+      expect(box.y).toBeGreaterThanOrEqual(pane.y - 1);
+      expect(box.x + box.width).toBeLessThanOrEqual(pane.x + pane.width + 1);
+      expect(box.y + box.height).toBeLessThanOrEqual(pane.y + pane.height + 1);
+    }
+  });
+}
+
 test("re-picking a direction on the mirrored split changes its layout too", async ({
   page,
 }) => {

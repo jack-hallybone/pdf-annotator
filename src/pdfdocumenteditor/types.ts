@@ -102,12 +102,24 @@ export type ImageStampAnnotation = {
   pageIndex: number;
   rect: PdfRect;
   comment: string;
+  // The original image, cropped part and all: `crop` only hides some of it.
   imageData: string;
-  mimeType: "image/png";
+  mimeType: ImageStampMimeType;
   widthPx: number;
   heightPx: number;
   // Clockwise degrees (0/90/180/270), independent of the page's own rotation.
   rotation?: number;
+  // How much of the image is hidden on each side, measured on the image itself (before `rotation`), as fractions of its width or height. `rect` is the part left showing.
+  crop?: ImageCrop;
+};
+
+export type ImageStampMimeType = "image/png" | "image/jpeg";
+
+export type ImageCrop = {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
 };
 
 export type PdfAnnotation =

@@ -443,6 +443,34 @@ test("colour swatches filter the list, and clearing them restores it", async ({
   await expect(page.locator(".annotation-row")).toHaveCount(total);
 });
 
+test("the sidebar's tabs are one tab stop, moved between with the arrow keys", async ({
+  page,
+}) => {
+  await openFixture(page);
+  await page.getByRole("button", { name: /show sidebar/i }).click();
+  const pages = page.getByRole("tab", { name: "Pages" });
+  const annotations = page.getByRole("tab", { name: "Annotations" });
+  await expect(pages).toHaveAttribute("aria-selected", "true");
+  await expect(pages).toHaveAttribute("tabindex", "0");
+  await expect(annotations).toHaveAttribute("tabindex", "-1");
+
+  await pages.focus();
+  await page.keyboard.press("ArrowRight");
+  await expect(annotations).toBeFocused();
+  await expect(annotations).toHaveAttribute("aria-selected", "true");
+  await expect(pages).toHaveAttribute("tabindex", "-1");
+  await expect(page.getByRole("list", { name: "Annotations" })).toBeVisible();
+
+  await page.keyboard.press("ArrowRight");
+  await expect(pages).toBeFocused();
+  await expect(pages).toHaveAttribute("aria-selected", "true");
+
+  await page.keyboard.press("End");
+  await expect(annotations).toBeFocused();
+  await page.keyboard.press("Home");
+  await expect(pages).toBeFocused();
+});
+
 test("the contents tab appears only for a document that has an outline", async ({
   page,
 }) => {
@@ -902,7 +930,7 @@ test("a crashed tab's parked copy is never saved over its file, and closing that
   await destinationDialog.getByRole("button", { name: "Cancel" }).click();
 
   // "Save changes" would take that same stale copy, so it stops at the destination dialog too.
-  await page.getByRole("button", { name: "Close this tab" }).click();
+  await page.getByRole("button", { name: "Close Untitled.pdf" }).click();
   await expect(page.locator(".tabbedapp-close-dialog")).toBeVisible();
   await page.getByRole("button", { name: "Save changes" }).click();
   await expect(destinationDialog).toBeVisible();
@@ -910,7 +938,7 @@ test("a crashed tab's parked copy is never saved over its file, and closing that
   expect(await savedFile(page, "Untitled.pdf")).toEqual(saved);
   await destinationDialog.getByRole("button", { name: "Cancel" }).click();
 
-  await page.getByRole("button", { name: "Close this tab" }).click();
+  await page.getByRole("button", { name: "Close Untitled.pdf" }).click();
   await page.getByRole("button", { name: "Discard changes" }).click();
   await expect(page.locator(".tabbedapp-document-tab")).toHaveCount(0);
 });
@@ -939,9 +967,7 @@ async function crashDocumentView(page: Page) {
     ).__crashNextResizeObserver = true;
   });
   await page.getByRole("button", { name: /show sidebar/i }).click();
-  await expect(
-    page.getByRole("button", { name: "Close this tab" }),
-  ).toBeVisible();
+  await expect(page.getByText("This document failed to load.")).toBeVisible();
 }
 
 async function drawStroke(page: Page, atHeight: number) {

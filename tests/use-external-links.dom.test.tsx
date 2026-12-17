@@ -22,7 +22,7 @@ function useLinksHarness(opens: OpenCall[], notices: string[]) {
   });
 }
 
-test("an untrusted link opens the confirmation dialog instead of opening", () => {
+test("a link opens the confirmation dialog instead of opening", () => {
   const opens: OpenCall[] = [];
   const { result } = renderHook(() => useLinksHarness(opens, []));
 
@@ -32,10 +32,6 @@ test("an untrusted link opens the confirmation dialog instead of opening", () =>
   assert.equal(
     result.current.pendingExternalLink?.url,
     "https://example.com/a",
-  );
-  assert.equal(
-    result.current.pendingExternalLink?.trustKey,
-    "https://example.com",
   );
 });
 
@@ -61,44 +57,6 @@ test("cancelling closes the dialog without opening", () => {
 
   assert.equal(result.current.pendingExternalLink, null);
   assert.equal(opens.length, 0);
-});
-
-test('"always" trusts the origin so later links from it open without a prompt', () => {
-  const opens: OpenCall[] = [];
-  const { result } = renderHook(() => useLinksHarness(opens, []));
-
-  act(() => result.current.requestExternalLink("https://trusted.example/a"));
-  act(() => result.current.confirmExternalLink({ always: true }));
-  assert.equal(opens.length, 1);
-
-  // Asserted through a local because node:assert/strict's `equal` is an assertion signature, so asserting the property itself narrows every later read of it.
-  act(() => result.current.requestExternalLink("https://trusted.example/b"));
-  const afterTrustedOpen = result.current.pendingExternalLink;
-  assert.equal(afterTrustedOpen, null);
-  assert.equal(opens.length, 2);
-  assert.equal(opens[1].url, "https://trusted.example/b");
-
-  act(() => result.current.requestExternalLink("https://other.example/c"));
-  assert.equal(
-    result.current.pendingExternalLink?.url,
-    "https://other.example/c",
-  );
-});
-
-test("trust is per-origin, not per-full-url; reset clears the trust list", () => {
-  const opens: OpenCall[] = [];
-  const { result } = renderHook(() => useLinksHarness(opens, []));
-
-  act(() => result.current.requestExternalLink("https://site.example/a"));
-  act(() => result.current.confirmExternalLink({ always: true }));
-
-  act(() => result.current.reset());
-
-  act(() => result.current.requestExternalLink("https://site.example/a"));
-  assert.equal(
-    result.current.pendingExternalLink?.url,
-    "https://site.example/a",
-  );
 });
 
 test("an unparseable url is ignored (no dialog, no open)", () => {
@@ -133,7 +91,7 @@ test("a disallowed url is refused with a notice even if confirmed", () => {
   const { result } = renderHook(() => useLinksHarness(opens, notices));
 
   act(() => result.current.requestExternalLink("https://example.com/a"));
-  act(() => result.current.confirmExternalLink({ always: true }));
+  act(() => result.current.confirmExternalLink());
   assert.equal(opens.length, 1);
 
   act(() => result.current.requestExternalLink("javascript:alert(1)"));
@@ -173,22 +131,6 @@ test("the url offered for confirmation is the sanitized url that opens", () => {
   assert.equal(opens[0].url, offeredUrl);
 });
 
-test("a trusted-origin repeat opens the sanitized url without a dialog", () => {
-  const opens: OpenCall[] = [];
-  const { result } = renderHook(() => useLinksHarness(opens, []));
-
-  act(() => result.current.requestExternalLink("https://trusted.example/a"));
-  act(() => result.current.confirmExternalLink({ always: true }));
-
-  act(() =>
-    result.current.requestExternalLink("https://user:secret@trusted.example/b"),
-  );
-
-  assert.equal(result.current.pendingExternalLink, null);
-  assert.equal(opens.length, 2);
-  assert.equal(opens[1].url, "https://trusted.example/b");
-});
-
 test("a failing opener surfaces a notice", async () => {
   const notices: string[] = [];
   const sourceIdRef = { current: "doc-1" };
@@ -211,129 +153,21 @@ test("a failing opener surfaces a notice", async () => {
 
   assert.deepEqual(notices, ["Could not open this link."]);
 });
+// A link with no address is keyed on the bare "mailto:", the one key every other address-less link shares.
 
-test('"always" on one mailto address does not trust the other addresses in the document', () => {
+// No "always allow": a link opened once still asks the next time, as does any other link to the same place.
+test("every link asks, even one already confirmed", () => {
   const opens: OpenCall[] = [];
   const { result } = renderHook(() => useLinksHarness(opens, []));
 
-  act(() =>
-    result.current.requestExternalLink(
-      "mailto:support@vendor.example?subject=Hi",
-    ),
-  );
-  assert.equal(
-    result.current.pendingExternalLink?.trustKey,
-    "mailto:support@vendor.example",
-  );
-  assert.equal(
-    result.current.pendingExternalLink?.trustScopeLabel,
-    "support@vendor.example",
-  );
-  act(() => result.current.confirmExternalLink({ always: true }));
+  act(() => result.current.requestExternalLink("https://site.example/a"));
+  act(() => result.current.confirmExternalLink());
   assert.equal(opens.length, 1);
 
-  act(() => result.current.requestExternalLink("mailto:attacker@evil.example"));
-  assert.equal(
-    result.current.pendingExternalLink?.url,
-    "mailto:attacker@evil.example",
-  );
-  assert.equal(opens.length, 1);
-  act(() => result.current.cancelExternalLink());
-
-  act(() =>
-    result.current.requestExternalLink(
-      "mailto:support@vendor.example,attacker@evil.example",
-    ),
-  );
-  assert.equal(
-    result.current.pendingExternalLink?.url,
-    "mailto:support@vendor.example,attacker@evil.example",
-  );
-  assert.equal(opens.length, 1);
-  act(() => result.current.cancelExternalLink());
-
-  act(() =>
-    result.current.requestExternalLink(
-      "mailto:support@vendor.example?subject=Later",
-    ),
-  );
-  assert.equal(result.current.pendingExternalLink, null);
-  assert.equal(opens.length, 2);
-  assert.equal(opens[1].url, "mailto:support@vendor.example?subject=Later");
-});
-
-// The trust key is the address part alone, so recipients added in the query would otherwise ride on it unseen - in any letter case, percent-encoded or padded, or as a field like reply-to that a to/cc/bcc blocklist would miss.
-test('"always" on a mailto address still asks before a link whose query adds anything but a subject or body', () => {
-  const opens: OpenCall[] = [];
-  const { result } = renderHook(() => useLinksHarness(opens, []));
-
-  act(() =>
-    result.current.requestExternalLink("mailto:support@vendor.example"),
-  );
-  act(() => result.current.confirmExternalLink({ always: true }));
-  assert.equal(opens.length, 1);
-
-  for (const url of [
-    "mailto:support@vendor.example?to=attacker@evil.example",
-    "mailto:support@vendor.example?cc=attacker@evil.example",
-    "mailto:support@vendor.example?bcc=attacker@evil.example&body=Hello",
-    "mailto:support@vendor.example?To=attacker@evil.example",
-    "mailto:support@vendor.example?cC=attacker@evil.example",
-    "mailto:support@vendor.example?BCC=attacker@evil.example",
-    "mailto:support@vendor.example?%62cc=attacker@evil.example",
-    "mailto:support@vendor.example?%42%43%43=attacker@evil.example",
-    "mailto:support@vendor.example?%20bcc=attacker@evil.example",
-    "mailto:support@vendor.example?reply-to=attacker@evil.example",
-  ]) {
+  for (const url of ["https://site.example/a", "https://site.example/b"]) {
     act(() => result.current.requestExternalLink(url));
     assert.equal(result.current.pendingExternalLink?.url, url);
     act(() => result.current.cancelExternalLink());
   }
   assert.equal(opens.length, 1);
-
-  act(() =>
-    result.current.requestExternalLink(
-      "mailto:support@vendor.example?subject=Later&body=Hello",
-    ),
-  );
-  assert.equal(result.current.pendingExternalLink, null);
-  assert.equal(opens.length, 2);
-});
-
-// A link with no address is keyed on the bare "mailto:", the one key every other address-less link shares.
-test('"always" on a mailto link with no address does not trust a later one that names recipients', () => {
-  const opens: OpenCall[] = [];
-  const { result } = renderHook(() => useLinksHarness(opens, []));
-
-  act(() =>
-    result.current.requestExternalLink(
-      "mailto:?to=support@vendor.example&subject=Hi",
-    ),
-  );
-  act(() => result.current.confirmExternalLink({ always: true }));
-  assert.equal(opens.length, 1);
-
-  act(() =>
-    result.current.requestExternalLink("mailto:?to=attacker@evil.example"),
-  );
-  assert.equal(
-    result.current.pendingExternalLink?.url,
-    "mailto:?to=attacker@evil.example",
-  );
-  assert.equal(opens.length, 1);
-});
-
-test("an http trust scope is still the origin, and is labelled as the origin", () => {
-  const opens: OpenCall[] = [];
-  const { result } = renderHook(() => useLinksHarness(opens, []));
-
-  act(() => result.current.requestExternalLink("https://example.com/a?b=1"));
-  assert.equal(
-    result.current.pendingExternalLink?.trustKey,
-    "https://example.com",
-  );
-  assert.equal(
-    result.current.pendingExternalLink?.trustScopeLabel,
-    "https://example.com",
-  );
 });

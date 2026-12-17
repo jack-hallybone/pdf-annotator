@@ -10,6 +10,7 @@ export type TabbedAppNotice = {
   id: number;
   message: string;
   tone?: TabbedAppNoticeTone;
+  key?: string;
 };
 
 // `alert` interrupts, `status` waits for a pause.
@@ -73,15 +74,11 @@ export function TabbedAppNoticeStack({
 
 export function ReadOnlyBanner({
   canEditCopy,
-  canUnlockOriginal,
   onEnableEditing,
-  onUnlockOriginal,
   reason,
 }: {
   canEditCopy: boolean;
-  canUnlockOriginal: boolean;
   onEnableEditing: () => void;
-  onUnlockOriginal: () => void;
   reason: PdfDocumentEditorReadOnlyReason;
 }) {
   return (
@@ -102,15 +99,7 @@ export function ReadOnlyBanner({
           >
             Edit a copy
           </button>
-          {canUnlockOriginal ? (
-            <button
-              className="protected-pdf-edit-button compact"
-              onClick={onUnlockOriginal}
-              type="button"
-            >
-              Unlock original
-            </button>
-          ) : null}
+          {/* The one choice: a copy that can still be saved over the original with Save As, rather than a second button that edits the original in place. */}
         </div>
       ) : null}
     </div>

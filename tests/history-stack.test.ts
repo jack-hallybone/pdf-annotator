@@ -161,9 +161,14 @@ test("documentHistorySnapshotByteSize counts a merge's removePages entry by its 
 });
 
 test("trimHistoryStack caps the image bytes the stack holds, under every other cap", () => {
-  // Ten entries, one 8 MiB stamp each: inside MAX_HISTORY_ENTRIES (20), no document entry at all, and 80 MiB of held image.
+  // Ten entries, each stamp an eighth of the budget: inside MAX_HISTORY_ENTRIES (20), no document entry at all, and a quarter more image than the budget.
   const entries = Array.from({ length: 10 }, (_, index) =>
-    annotationHistoryEntry([imageStamp(`stamp-${index}`, 8 * ONE_MIB)]),
+    annotationHistoryEntry([
+      imageStamp(
+        `stamp-${index}`,
+        Math.ceil(MAX_IMAGE_HISTORY_TOTAL_BYTES / 8),
+      ),
+    ]),
   );
   assert.ok(
     historyStackImageByteSize(entries) > MAX_IMAGE_HISTORY_TOTAL_BYTES,
@@ -184,7 +189,10 @@ test("trimHistoryStack caps the image bytes the stack holds, under every other c
 test("a single step heavier than the whole budget is not kept", () => {
   const oversized = annotationHistoryEntry(
     Array.from({ length: 40 }, (_, index) =>
-      imageStamp(`stamp-${index}`, 2 * ONE_MIB),
+      imageStamp(
+        `stamp-${index}`,
+        Math.ceil(MAX_IMAGE_HISTORY_TOTAL_BYTES / 32),
+      ),
     ),
   );
 

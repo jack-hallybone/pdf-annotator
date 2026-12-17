@@ -1,20 +1,10 @@
-/* The canonical version of this file is pdf-annotator/src/theme.css;
-   reference-manager, literature-pdf-bibtex-downloader,
-   word-bibtex-citation-addin and self-documenting-project-manager each hold
-   a read-only copy at src/theme.css. Change the canonical version only, then
-   copy it by hand over every copy; a copy is never changed on its own, so
-   suggest the change for the canonical version, which decides. The other
-   eight projects' stylesheets are their own. */
-
-/* Provides consistent design language and boilerplate to multiple projects. */
+/* This app's own design tokens and base styles. It is no longer shared: the reference manager keeps its own, and the two stay alike by following STYLE.md, not by copying this file. */
 
 /* Retint by redeclaring a --theme-* value in a stylesheet that loads after this one. */
 
-/* A token or class earns its place by demonstrated real use — here or in a consuming project — and loses it the same way. */
+/* A token or class earns its place by demonstrated real use and loses it the same way. */
 
 /* A name implying siblings — an ordinal step like a size or z-tier, or a paired opposite like a direction — earns the whole set once one member is real. */
-
-/* Every selector here is global, so a scoped-styles project (Svelte, CSS Modules) reusing a class name like .dialog or .backdrop still gets this rule too. */
 
 /* ---- Tokens ---- */
 
@@ -821,7 +811,7 @@ dialog::backdrop,
   }
 }
 
-/* Confirmed by two consuming projects independently rebuilding this for a settings or field grid. */
+/* A settings or field grid. */
 .tile-grid {
   display: grid;
   gap: var(--theme-space-sm);
@@ -888,7 +878,7 @@ dialog::backdrop,
   z-index: var(--theme-z-top);
 }
 
-/* Placement only — compose with .panel (or .panel.banner for a toned message) for shape, as a consuming project already does. */
+/* Placement only — compose with .panel (or .panel.banner for a toned message) for shape. */
 .toast {
   inset-block-end: var(--theme-space-xl);
   inset-inline-start: 50%;
@@ -924,7 +914,7 @@ dialog::backdrop,
   color: var(--theme-ink-muted);
 }
 
-/* Plain-text counterpart to .text-muted, confirmed by three consuming projects independently rebuilding this trio. */
+/* Plain-text counterpart to .text-muted. */
 .text-success {
   color: var(--theme-success);
 }
@@ -958,7 +948,7 @@ dialog::backdrop,
   font-size: var(--theme-text-3xl);
 }
 
-/* Compose with .text-xs/.text-muted for size/colour; confirmed by three consuming projects hand-rolling this with five different letter-spacing values. */
+/* Compose with .text-xs/.text-muted for size/colour. */
 .text-label {
   font-weight: var(--theme-weight-semibold);
   letter-spacing: 0.08em;

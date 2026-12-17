@@ -52,6 +52,7 @@ export {
   cachePageBaseRenderMode,
   canvasLooksEmpty,
   pageHasRenderableContent,
+  PDF_TO_CSS_UNITS,
   releaseCanvasBuffer,
   safeCanvasPixelRatio,
 } from "./pdfRender";
@@ -64,6 +65,8 @@ export {
 } from "./viewerConfig";
 
 export type { RgbColor } from "./annotationColors";
+export { CroppedImage } from "./components/PageAnnotationOverlays";
+export type { DocumentBusyOperation } from "./useDocumentModel";
 export type { PdfOutlineEntry } from "./pdfOutline";
 export type {
   PdfDocumentEditorNoticeOptions,
@@ -111,6 +114,7 @@ export type { PdfDocumentEditorReadOnlyReason } from "./pdfProtection";
 export type { SplitAxis } from "./useSplitResizer";
 export type {
   FreeTextAnnotation,
+  ImageCrop,
   ImageStampAnnotation,
   InkAnnotation,
   LoadedPage,

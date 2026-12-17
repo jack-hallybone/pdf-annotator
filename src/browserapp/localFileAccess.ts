@@ -332,12 +332,14 @@ function requestFileSystemHandle(item: DataTransferItem) {
 }
 
 export async function localPdfFilesFromHandles(handles: LocalPdfFileHandle[]) {
-  const files = await Promise.allSettled(
-    handles.filter(isPdfFileHandle).map(async (handle) => ({
-      file: await handle.getFile(),
-      handle,
-    })),
-  );
+  // One at a time, and each read tried twice: several handles from one launch read all at once have been seen to fail all but one, and a file that is skipped here never opens.
+  const files: PromiseSettledResult<{
+    file: File;
+    handle: LocalPdfFileHandle;
+  }>[] = [];
+  for (const handle of handles.filter(isPdfFileHandle)) {
+    files.push(await readHandleWithRetry(handle));
+  }
   const readableFiles = files.flatMap((result) =>
     result.status === "fulfilled" && isPdfFile(result.value.file)
       ? [result.value]
@@ -352,6 +354,24 @@ export async function localPdfFilesFromHandles(handles: LocalPdfFileHandle[]) {
   }
 
   return readableFiles;
+}
+
+async function readHandleWithRetry(
+  handle: LocalPdfFileHandle,
+): Promise<PromiseSettledResult<{ file: File; handle: LocalPdfFileHandle }>> {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return {
+        status: "fulfilled",
+        value: { file: await handle.getFile(), handle },
+      };
+    } catch (reason) {
+      if (attempt >= 1) {
+        return { status: "rejected", reason };
+      }
+      await new Promise((resolve) => setTimeout(resolve, 150));
+    }
+  }
 }
 
 async function requestReadWritePermission(handle: LocalPdfFileHandle) {

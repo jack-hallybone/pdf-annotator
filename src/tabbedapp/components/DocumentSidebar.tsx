@@ -13,14 +13,16 @@ import {
   ChevronLeft,
   ChevronUp,
   FilePlus2,
+  Ruler,
   Files,
   List,
   MessageSquareText,
   MoreVertical,
+  Plus,
   RotateCw,
   Trash2,
 } from "lucide-react";
-import { foregroundOn, rgbToHex } from "../../pdfdocumenteditor";
+import { CroppedImage, foregroundOn, rgbToHex } from "../../pdfdocumenteditor";
 import {
   FREE_TEXT_LINE_HEIGHT,
   freeTextVisualLines,
@@ -35,6 +37,7 @@ import {
   cachedPageBaseRenderMode,
   canvasLooksEmpty,
   pageHasRenderableContent,
+  PDF_TO_CSS_UNITS,
   releaseCanvasBuffer,
   safeCanvasPixelRatio,
 } from "../../pdfdocumenteditor";
@@ -89,6 +92,7 @@ type DocumentSidebarProps = {
     bookmarked: boolean,
   ) => void;
   onSetAnnotationComment: (annotationId: string, comment: string) => void;
+  commentFocusRequest?: { annotationId: string; key: number } | null;
   outline: PdfOutlineEntry[];
   selectedAnnotationIds: string[];
   tab: DocumentSidebarTab;
@@ -99,7 +103,10 @@ type DocumentSidebarProps = {
   ) => void;
   onClose: () => void;
   onDeletePage: (pageIndex?: number) => void;
-  onMergePdf: () => void;
+  // Brings another PDF's pages in after `afterPageIndex`, or at the end when it is left out.
+  onMergePdf: (afterPageIndex?: number) => void;
+  // Asks for a size, then adds a blank page of it after `afterPageIndex`.
+  onAddPageOfSize: (afterPageIndex: number) => void;
   onMovePageDown: (pageIndex?: number) => void;
   onMovePageUp: (pageIndex?: number) => void;
   onRotatePage: (pageIndex?: number) => void;
@@ -135,10 +142,12 @@ export function DocumentSidebar({
   onSetAnnotationComment,
   outline,
   selectedAnnotationIds,
+  commentFocusRequest = null,
   tab,
   onClose,
   onDeletePage,
   onMergePdf,
+  onAddPageOfSize,
   onMovePageDown,
   onMovePageUp,
   onRotatePage,
@@ -168,11 +177,51 @@ export function DocumentSidebar({
       SIDEBAR_ROW_CHROME_HEIGHT,
   );
 
+  // The "+" between two thumbnails, or after the last, whose menu is open: the index of the page it adds after.
+  const [insertMenuAfter, setInsertMenuAfter] = useState<number | null>(null);
+
   useEffect(() => {
     if (busy && pageMenuIndex !== null) {
       setPageMenuIndex(null);
     }
   }, [busy, pageMenuIndex, setPageMenuIndex]);
+
+  useEffect(() => {
+    if ((busy || readOnly) && insertMenuAfter !== null) {
+      setInsertMenuAfter(null);
+    }
+  }, [busy, insertMenuAfter, readOnly]);
+
+  function insertControl(afterIndex: number, trailing: boolean) {
+    return (
+      <PageInsertControl
+        afterIndex={afterIndex}
+        canMergePdf={canMergePdf}
+        disabled={busy || readOnly}
+        menuOpen={insertMenuAfter === afterIndex}
+        onAddPage={(kind) => {
+          setInsertMenuAfter(null);
+          onAddPage(afterIndex, "after", kind);
+        }}
+        onMergePdf={() => {
+          setInsertMenuAfter(null);
+          onMergePdf(afterIndex);
+        }}
+        onAddPageOfSize={() => {
+          setInsertMenuAfter(null);
+          onAddPageOfSize(afterIndex);
+        }}
+        onMenuToggle={() =>
+          setInsertMenuAfter((current) =>
+            current === afterIndex ? null : afterIndex,
+          )
+        }
+        onMenuClose={() => setInsertMenuAfter(null)}
+        pageCount={pages.length}
+        trailing={trailing}
+      />
+    );
+  }
 
   // Asked when the panel opens, not at load.
   useEffect(() => {
@@ -303,9 +352,9 @@ export function DocumentSidebar({
       : EMPTY_ANNOTATION_ROWS;
   const filter = prunedAnnotationFilter(annotationFilter, rows);
   const tabs: { icon: ReactNode; id: DocumentSidebarTab; label: string }[] = [
-    { icon: <Files size={17} />, id: "pages", label: "Pages" },
+    { icon: <Files size={16} />, id: "pages", label: "Pages" },
     {
-      icon: <MessageSquareText size={17} />,
+      icon: <MessageSquareText size={16} />,
       id: "annotations",
       label: "Annotations",
     },
@@ -313,7 +362,7 @@ export function DocumentSidebar({
     ...(outline.length > 0
       ? [
           {
-            icon: <List size={17} />,
+            icon: <List size={16} />,
             id: "contents" as const,
             label: "Contents",
           },
@@ -324,6 +373,7 @@ export function DocumentSidebar({
   return (
     <aside
       className="document-sidebar panel raised z-panel no-print"
+      data-keeps-annotation-selection=""
       style={{ width }}
     >
       <div className="document-sidebar-header row nowrap">
@@ -340,7 +390,30 @@ export function DocumentSidebar({
               id={`${panelId}-tab-${item.id}`}
               key={item.id}
               onClick={() => onChangeTab(item.id)}
+              onKeyDown={(event) => {
+                // The tab pattern's keys: the strip is one tab stop, and Left, Right, Home and End move between its tabs, choosing each as they reach it.
+                const index = tabs.findIndex(({ id }) => id === item.id);
+                const nextIndex =
+                  event.key === "ArrowLeft"
+                    ? (index - 1 + tabs.length) % tabs.length
+                    : event.key === "ArrowRight"
+                      ? (index + 1) % tabs.length
+                      : event.key === "Home"
+                        ? 0
+                        : event.key === "End"
+                          ? tabs.length - 1
+                          : null;
+                if (nextIndex === null) {
+                  return;
+                }
+
+                event.preventDefault();
+                const next = tabs[nextIndex];
+                onChangeTab(next.id);
+                document.getElementById(`${panelId}-tab-${next.id}`)?.focus();
+              }}
               role="tab"
+              tabIndex={tab === item.id ? 0 : -1}
               title={item.label}
               type="button"
             >
@@ -383,6 +456,7 @@ export function DocumentSidebar({
             readOnly={readOnly}
             rows={rows}
             selectedAnnotationIds={selectedAnnotationIds}
+            commentFocusRequest={commentFocusRequest}
           />
         ) : null}
         {tab === "contents" ? (
@@ -428,24 +502,20 @@ export function DocumentSidebar({
                   showAnnotations={showAnnotations}
                   onThumbnailPageLoad={onThumbnailPageLoad}
                   thumbnailWidth={thumbnailWidth}
+                  insertControl={
+                    index < pages.length - 1 && !readOnly
+                      ? insertControl(index, false)
+                      : null
+                  }
                 />
               );
             })}
             {bottomSpacerHeight > 0 ? (
               <div aria-hidden="true" style={{ height: bottomSpacerHeight }} />
             ) : null}
-            {canMergePdf && pages.length > 0 ? (
-              <button
-                className="merge-pdf-button row nowrap"
-                disabled={busy || readOnly}
-                onClick={onMergePdf}
-                title="Add PDF"
-                type="button"
-              >
-                <FilePlus2 size={14} />
-                Add PDF
-              </button>
-            ) : null}
+            {pages.length > 0 && !readOnly
+              ? insertControl(pages.length - 1, true)
+              : null}
           </>
         )}
       </div>
@@ -530,6 +600,8 @@ type PageThumbnailProps = {
   readOnly: boolean;
   showAnnotations: boolean;
   thumbnailWidth: number;
+  // The "+" in the gap below this thumbnail, for adding pages or a PDF between it and the next.
+  insertControl?: ReactNode;
 };
 
 function PageThumbnail({
@@ -556,6 +628,7 @@ function PageThumbnail({
   readOnly,
   showAnnotations,
   thumbnailWidth,
+  insertControl = null,
 }: PageThumbnailProps) {
   const [thumbnailRef, thumbnailVisible] =
     useElementVisibility<HTMLDivElement>("400px");
@@ -739,6 +812,122 @@ function PageThumbnail({
           </button>
         </div>
       ) : null}
+      {insertControl}
+    </div>
+  );
+}
+
+type PageInsertControlProps = {
+  afterIndex: number;
+  canMergePdf: boolean;
+  disabled: boolean;
+  menuOpen: boolean;
+  onAddPage: (kind: "blank" | "lined") => void;
+  onMenuClose: () => void;
+  onMenuToggle: () => void;
+  onMergePdf: () => void;
+  onAddPageOfSize: () => void;
+  pageCount: number;
+  // After the last page: a full-width button that always shows, not the "+" that shows in the gap between two thumbnails while it is pointed at or focused.
+  trailing: boolean;
+};
+
+function PageInsertControl({
+  afterIndex,
+  canMergePdf,
+  disabled,
+  menuOpen,
+  onAddPage,
+  onMenuClose,
+  onMenuToggle,
+  onMergePdf,
+  onAddPageOfSize,
+  pageCount,
+  trailing,
+}: PageInsertControlProps) {
+  const menuId = useId();
+  const label = trailing
+    ? "Add page or PDF at the end"
+    : `Add page or PDF between pages ${afterIndex + 1} and ${afterIndex + 2}`;
+  return (
+    <div
+      className={`page-insert ${trailing ? "page-insert-trailing" : "page-insert-gap"}${menuOpen ? " page-insert-open" : ""}`}
+      onBlur={(event) => {
+        if (menuOpen && !event.currentTarget.contains(event.relatedTarget)) {
+          onMenuClose();
+        }
+      }}
+      onKeyDown={(event) => {
+        if (menuOpen && event.key === "Escape") {
+          event.stopPropagation();
+          onMenuClose();
+        }
+      }}
+    >
+      <button
+        aria-controls={menuOpen ? menuId : undefined}
+        aria-expanded={menuOpen}
+        aria-label={label}
+        className={
+          trailing
+            ? "page-insert-button merge-pdf-button row nowrap"
+            : "page-insert-button page-insert-plus icon-center"
+        }
+        disabled={disabled}
+        onClick={(event) => {
+          event.stopPropagation();
+          onMenuToggle();
+        }}
+        title={label}
+        type="button"
+      >
+        <Plus size={14} />
+        {trailing ? <span>Add</span> : null}
+      </button>
+      {menuOpen ? (
+        <div
+          aria-label={label}
+          className="panel floating menu page-menu page-insert-menu z-dropdown"
+          id={menuId}
+        >
+          <button
+            className={PAGE_MENU_ITEM_CLASS}
+            onClick={() => onAddPage("blank")}
+            type="button"
+          >
+            <PageInsertIcon lined={false} />
+            <span>Blank page</span>
+          </button>
+          <button
+            className={PAGE_MENU_ITEM_CLASS}
+            onClick={() => onAddPage("lined")}
+            type="button"
+          >
+            <PageInsertIcon lined />
+            <span>Lined page</span>
+          </button>
+          <button
+            className={PAGE_MENU_ITEM_CLASS}
+            onClick={onAddPageOfSize}
+            type="button"
+          >
+            <Ruler className="page-menu-item-icon" size={14} />
+            <span>Blank page, choose size…</span>
+          </button>
+          {canMergePdf ? (
+            <button
+              className={PAGE_MENU_ITEM_CLASS}
+              onClick={onMergePdf}
+              type="button"
+            >
+              <Files className="page-menu-item-icon" size={14} />
+              <span>
+                {afterIndex === pageCount - 1 ? "PDF at the end…" : "PDF here…"}
+              </span>
+            </button>
+          ) : null}
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -874,23 +1063,41 @@ function ThumbnailPageCanvas({
     const pixelRatio = safeCanvasPixelRatio(
       viewport.width,
       viewport.height,
-      window.devicePixelRatio || 1,
+      Math.max(2, window.devicePixelRatio || 1),
     );
     canvas.width = Math.ceil(viewport.width * pixelRatio);
     canvas.height = Math.ceil(viewport.height * pixelRatio);
     canvas.style.width = `${viewport.width}px`;
     canvas.style.height = `${viewport.height}px`;
-    context.setTransform(pixelRatio, 0, 0, pixelRatio, 0, 0);
+
+    // The page is drawn as the main view draws it at 100%, then shrunk to the thumbnail. Drawn straight at a thumbnail's size, text is two or three pixels high, and some PDFs' text came out squashed sideways there while the same page read fine in the main view: at that size the text is laid out by different rules than at a readable size. Shrinking a page drawn at a readable size gives the thumbnail exactly the main view's text.
+    const fullViewport = page.getViewport({
+      scale: Math.max(renderScale * pixelRatio, PDF_TO_CSS_UNITS),
+    });
+    const fullCanvas = document.createElement("canvas");
+    fullCanvas.width = Math.ceil(fullViewport.width);
+    fullCanvas.height = Math.ceil(fullViewport.height);
+    const fullContextOrNull = fullCanvas.getContext("2d");
+    if (!fullContextOrNull) {
+      return;
+    }
+    const fullContext = fullContextOrNull;
 
     async function renderThumbnail(annotationMode: number) {
-      renderContext.clearRect(0, 0, viewport.width, viewport.height);
+      fullContext.clearRect(0, 0, fullCanvas.width, fullCanvas.height);
       renderTask = page.render({
         annotationMode,
-        canvas: renderCanvas,
-        canvasContext: renderContext,
-        viewport,
+        canvas: fullCanvas,
+        canvasContext: fullContext,
+        viewport: fullViewport,
       });
       await renderTask.promise;
+      if (cancelled) {
+        return;
+      }
+      renderContext.setTransform(1, 0, 0, 1, 0, 0);
+      renderContext.clearRect(0, 0, renderCanvas.width, renderCanvas.height);
+      drawShrunk(fullCanvas, renderCanvas);
     }
 
     async function renderThumbnailWithRecovery() {
@@ -939,10 +1146,41 @@ function ThumbnailPageCanvas({
       cancelled = true;
       renderTask?.cancel();
       releaseCanvasBuffer(renderCanvas);
+      releaseCanvasBuffer(fullCanvas);
     };
   }, [page, width]);
 
   return <canvas className="thumbnail-canvas" ref={canvasRef} />;
+}
+
+// Halves the image until the next halving would pass the target, then draws the last step at the target size: one big jump down skips most of the source's pixels and leaves thin strokes broken.
+function drawShrunk(source: HTMLCanvasElement, target: HTMLCanvasElement) {
+  let current: HTMLCanvasElement = source;
+  const scratch: HTMLCanvasElement[] = [];
+  while (
+    current.width / 2 >= target.width &&
+    current.height / 2 >= target.height
+  ) {
+    const next = document.createElement("canvas");
+    next.width = Math.ceil(current.width / 2);
+    next.height = Math.ceil(current.height / 2);
+    const nextContext = next.getContext("2d");
+    if (!nextContext) {
+      break;
+    }
+    nextContext.imageSmoothingQuality = "high";
+    nextContext.drawImage(current, 0, 0, next.width, next.height);
+    scratch.push(next);
+    current = next;
+  }
+  const context = target.getContext("2d");
+  if (context) {
+    context.imageSmoothingQuality = "high";
+    context.drawImage(current, 0, 0, target.width, target.height);
+  }
+  for (const canvas of scratch) {
+    releaseCanvasBuffer(canvas);
+  }
 }
 
 function ThumbnailAnnotations({
@@ -1056,14 +1294,13 @@ function ThumbnailAnnotations({
                 annotation.rotation ?? 0,
               );
             return (
-              <image
-                height={Math.max(4, localHeight)}
-                href={`data:${annotation.mimeType};base64,${annotation.imageData}`}
-                key={annotation.id}
-                preserveAspectRatio="xMidYMid meet"
-                transform={transform}
-                width={Math.max(4, localWidth)}
-              />
+              <g key={annotation.id} transform={transform}>
+                <CroppedImage
+                  annotation={annotation}
+                  height={Math.max(4, localHeight)}
+                  width={Math.max(4, localWidth)}
+                />
+              </g>
             );
           }
         }
